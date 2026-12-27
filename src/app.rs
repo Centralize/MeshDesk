@@ -1321,7 +1321,7 @@ impl MeshApp {
                 Row {
                     key: c.conv_key(),
                     title: c.name.clone(),
-                    preview: if pv.is_empty() { format!("{} · heard {}", p::kind_name(c.kind), ago(c.last_heard())) } else { pv },
+                    preview: if pv.is_empty() { format!("{} · heard {}", p::kind_name(c.kind), heard_ago(c.last_heard())) } else { pv },
                     time: t.max(c.last_heard()),
                     unread: u,
                     badge: initials(&c.name),
@@ -1478,7 +1478,7 @@ impl MeshApp {
                 let route = if contact_on_radio { c.path_text() } else { "kept on this PC".into() };
                 (
                     c.name.clone(),
-                    format!("{} · {} · heard {}", p::kind_name(c.kind), route, ago(c.last_heard())),
+                    format!("{} · {} · heard {}", p::kind_name(c.kind), route, heard_ago(c.last_heard())),
                     color_for(&c.key),
                     initials(&c.name),
                 )
@@ -1740,7 +1740,7 @@ fn contact_info(ui: &mut Ui, c: &Contact, on_radio: bool, acts: &mut Vec<Action>
             acts.push(Action::PutOnRadio(c.key));
         }
         ui.add_space(8.0);
-        kv(ui, "Last heard", ago(c.last_heard()));
+        kv(ui, "Last heard", heard_ago(c.last_heard()));
         caps(ui, "Public key");
         ui.add(egui::Label::new(RichText::new(p::hex(&c.key)).monospace().size(11.5).color(TEXT)).wrap());
         if plain_button(ui, "Clear chat history").clicked() {
@@ -1749,7 +1749,7 @@ fn contact_info(ui: &mut Ui, c: &Contact, on_radio: bool, acts: &mut Vec<Action>
         return;
     }
     kv(ui, "Route", c.path_text());
-    kv(ui, "Last heard", ago(c.last_heard()));
+    kv(ui, "Last heard", heard_ago(c.last_heard()));
     if c.lat != 0.0 || c.lon != 0.0 {
         kv(ui, "Location", format!("{:.4}, {:.4}", c.lat, c.lon));
     } else {
@@ -1805,7 +1805,10 @@ struct NodeRow {
     on_radio: bool,
     favourite: bool,
     route: String,
+    /// by our clocks (0 = not known)
     heard: u32,
+    /// the node's own clock in its last advert (only a hint)
+    own_clock: u32,
     lat: f64,
     lon: f64,
 }
@@ -1820,7 +1823,7 @@ impl MeshApp {
             .contacts
             .iter()
             .map(|c| {
-                let heard = s.book.get(&p::hex(&c.key)).map(|e| e.heard).unwrap_or(0);
+                let heard = s.book.get(&p::hex(&c.key)).map(|e| e.seen(now)).unwrap_or(0);
                 NodeRow {
                     key: c.key,
                     name: c.name.clone(),
@@ -1829,6 +1832,7 @@ impl MeshApp {
                     favourite: c.favourite(),
                     route: c.path_text(),
                     heard: c.last_heard().max(heard),
+                    own_clock: c.last_advert,
                     lat: c.lat,
                     lon: c.lon,
                 }
@@ -1853,6 +1857,7 @@ impl MeshApp {
                     None => "-".into(),
                 },
                 heard: e.seen(now),
+                own_clock: e.last_advert,
                 lat: e.lat,
                 lon: e.lon,
             });
@@ -1966,7 +1971,14 @@ impl MeshApp {
                 let cell = |ui: &mut Ui, r: egui::Rect| ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::left_to_right(Align::Center)));
                 let head = row(ui, 30.0, false);
                 for (i, h) in ["", "Name", "Type", "Route", "Last heard", "Distance", "Stored", ""].iter().enumerate() {
-                    cell(ui, head[i]).label(RichText::new(*h).size(12.0).color(WEAK).strong());
+                    let r = cell(ui, head[i]).label(RichText::new(*h).size(12.0).color(WEAK).strong());
+                    if i == 4 {
+                        r.on_hover_text(
+                            "When your radio or this PC last heard each node. These clocks are kept in sync by the app.\n\
+                             An orange dot means the node's own clock is wrong (many repeaters never set theirs), \
+                             so its own time isn't used.",
+                        );
+                    }
                 }
                 if list.is_empty() {
                     ui.add_space(20.0);
@@ -1997,7 +2009,14 @@ impl MeshApp {
                         };
                         pill(&mut cell(ui, cols[2]), p::kind_name(c.kind), kc, CARD2);
                         cell(ui, cols[3]).add(egui::Label::new(RichText::new(&c.route).color(if c.on_radio { TEXT } else { WEAK })).truncate());
-                        cell(ui, cols[4]).label(ago(c.heard));
+                        let off = p::clock_looks_wrong(c.own_clock, c.heard, now);
+                        let txt = RichText::new(heard_ago(c.heard)).color(if c.heard == 0 { WEAK } else { TEXT });
+                        cell(ui, cols[4]).label(txt).on_hover_text(heard_hint(c.own_clock, c.heard));
+                        if off {
+                            // a small mark: hover explains the node's clock is off
+                            let r = cols[4];
+                            ui.painter().circle_filled(egui::pos2(r.right() - 10.0, r.center().y), 3.0, WARN);
+                        }
                         let d = match dist(c) {
                             Some(km) if km < 10.0 => format!("{km:.1} km"),
                             Some(km) => format!("{km:.0} km"),

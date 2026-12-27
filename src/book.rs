@@ -23,11 +23,13 @@ pub struct BookEntry {
     pub path_raw: u8,
     pub path: String,
     pub name: String,
-    /// the node's own advert time
+    /// the node's own clock in its last advert; often wrong (many repeaters
+    /// never set their clock), so only shown as a hint
     pub last_advert: u32,
     pub lat: f64,
     pub lon: f64,
-    /// this PC's clock when we last heard of it
+    /// when your radio or this PC last heard it (clocks the app keeps in
+    /// sync); 0 = not known
     pub heard: u32,
     /// hops of the last advert heard from it
     pub advert_hops: Option<u8>,
@@ -103,7 +105,9 @@ impl BookEntry {
             last_advert: self.last_advert,
             lat: self.lat,
             lon: self.lon,
-            lastmod: 0,
+            // tell the radio when it was really last heard; 1 = "long ago"
+            // (0 would make the radio stamp it as heard just now)
+            lastmod: p::trusted_time(self.heard, p::now_unix()).unwrap_or(1),
         }
     }
 
@@ -120,10 +124,10 @@ impl BookEntry {
         self.advert_hops.or_else(|| p::path_hops(self.path_raw))
     }
 
-    /// When it was last heard of (our clock; its own advert time if that
-    /// is newer but not in the future).
+    /// When it was last heard, by our own clocks only (0 = not known).
+    /// The node's own advert time is never used: its clock may be unset.
     pub fn seen(&self, now: u32) -> u32 {
-        self.heard.max(self.last_advert.min(now))
+        p::trusted_time(self.heard, now).unwrap_or(0)
     }
 }
 
@@ -371,9 +375,32 @@ mod tests {
         assert_eq!(back.path, vec![1, 2, 3, 4]);
         assert_eq!(back.out_path_len, 2);
         let cmd = p::cmd_add_update_contact(&back);
-        assert_eq!(cmd.len(), 1 + 32 + 3 + 64 + 32 + 4 + 8);
+        // never heard by us: sent as "long ago", so the radio doesn't call it fresh
+        assert_eq!(cmd.len(), 1 + 32 + 3 + 64 + 32 + 4 + 8 + 4);
         assert_eq!(cmd[0], p::CMD_ADD_UPDATE_CONTACT);
         assert_eq!(cmd[35], 0x42);
         assert_eq!(&cmd[36..40], &[1, 2, 3, 4]);
+        assert_eq!(&cmd[144..148], &1u32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_nodes_own_clock_never_counts_as_last_heard() {
+        let now = p::now_unix();
+        // a repeater whose clock was never set (adverts say early 1970)
+        let mut e = BookEntry { kind: p::ADV_TYPE_REPEATER, last_advert: 5_000_000, ..Default::default() };
+        assert_eq!(e.seen(now), 0, "unknown, not 20 000 days ago");
+        assert!(p::clock_looks_wrong(e.last_advert, e.heard, now));
+        // one whose clock runs 285 days behind; we heard it a minute ago
+        e.heard = now - 60;
+        e.last_advert = now - 285 * 86_400;
+        assert_eq!(e.seen(now), now - 60);
+        assert!(p::clock_looks_wrong(e.last_advert, e.heard, now));
+        // a correct clock is fine; a future one isn't trusted
+        assert!(!p::clock_looks_wrong(now - 70, now - 60, now));
+        assert_eq!(p::trusted_time(now + 86_400, now), None);
+        // what we send back to the radio is our own time, not the node's
+        let key = [9u8; 32];
+        assert_eq!(e.to_rec(key).lastmod, now - 60);
+        assert_eq!(&p::cmd_add_update_contact(&e.to_rec(key))[144..148], &(now - 60).to_le_bytes());
     }
 }

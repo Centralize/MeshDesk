@@ -206,6 +206,31 @@ pub fn ago(ts: u32) -> String {
     }
 }
 
+/// "Last heard" in words; 0 means we don't know when.
+pub fn heard_ago(ts: u32) -> String {
+    if ts == 0 {
+        "unknown".into()
+    } else {
+        ago(ts)
+    }
+}
+
+/// Hover text for a "last heard" time; points out a node whose own clock is off.
+pub fn heard_hint(own_clock: u32, heard: u32) -> String {
+    let mut t = if heard == 0 {
+        "Not heard while your radio was connected to this app, so the time isn't known yet.".to_string()
+    } else {
+        format!("Heard by your radio or this PC on {}.", local_time(heard, "%Y-%m-%d %H:%M"))
+    };
+    if crate::protocol::clock_looks_wrong(own_clock, heard, crate::protocol::now_unix()) {
+        t.push_str(&format!(
+            "\nThis node's own clock looks wrong: its adverts say {}. That clock is set on the node itself, so it isn't used here.",
+            local_time(own_clock, "%Y-%m-%d")
+        ));
+    }
+    t
+}
+
 pub fn local_time(ts: u32, fmt: &str) -> String {
     chrono::DateTime::from_timestamp(ts as i64, 0)
         .map(|d| d.with_timezone(&chrono::Local).format(fmt).to_string())

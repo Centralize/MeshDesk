@@ -296,8 +296,26 @@ pub fn cmd_get_advert_path(pub_key: &[u8; 32]) -> Vec<u8> {
     v
 }
 
+/// Earliest time we believe: MeshCore radios didn't exist before 2025, so an
+/// older time means a clock that was never set.
+pub const TRUSTED_SINCE: u32 = 1_735_689_600; // 2025-01-01
+
+/// A time from a clock we keep in sync (this PC, or our radio after the app
+/// set it), if it looks sane: not before 2025 and not in the future.
+pub fn trusted_time(t: u32, now: u32) -> Option<u32> {
+    (t >= TRUSTED_SINCE && t <= now.saturating_add(600)).then_some(t)
+}
+
+/// A node's own advert time is set by its own clock. Many repeaters never
+/// set theirs, so it's only shown as a hint, never as "last heard".
+pub fn clock_looks_wrong(own: u32, heard: u32, now: u32) -> bool {
+    own != 0 && (trusted_time(own, now).is_none() || (heard != 0 && own.abs_diff(heard) > 86_400))
+}
+
 /// Put a contact on the radio exactly as it was read (route included).
-/// The radio stamps it with its own clock, so it counts as fresh.
+/// A non-zero `lastmod` is sent too: the radio keeps it as "last heard"
+/// (and replaces the longest-unheard first when full). Zero lets the radio
+/// stamp it with its own clock.
 pub fn cmd_add_update_contact(c: &ContactRec) -> Vec<u8> {
     let mut v = vec![CMD_ADD_UPDATE_CONTACT];
     v.extend_from_slice(&c.pub_key);
@@ -315,6 +333,9 @@ pub fn cmd_add_update_contact(c: &ContactRec) -> Vec<u8> {
     v.extend_from_slice(&c.last_advert.to_le_bytes());
     v.extend_from_slice(&((c.lat * 1e6).round() as i32).to_le_bytes());
     v.extend_from_slice(&((c.lon * 1e6).round() as i32).to_le_bytes());
+    if c.lastmod != 0 {
+        v.extend_from_slice(&c.lastmod.to_le_bytes());
+    }
     v
 }
 

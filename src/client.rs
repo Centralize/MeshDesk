@@ -40,9 +40,11 @@ pub struct Contact {
     pub path_raw: u8,
     pub path: Vec<u8>,
     pub name: String,
+    /// the node's own clock in its last advert (may be unset or wrong)
     pub last_advert: u32,
     pub lat: f64,
     pub lon: f64,
+    /// the radio's clock when it last heard from it (or the app changed it)
     pub lastmod: u32,
     /// our clock when we last heard of it (advert push)
     pub heard_local: u32,
@@ -60,8 +62,13 @@ impl Contact {
             n => format!("{n} hops"),
         }
     }
+    /// When it was last heard, by this PC or by the radio (whose clock the
+    /// app sets). Never the node's own advert time: its clock may be unset.
+    /// 0 = not known.
     pub fn last_heard(&self) -> u32 {
-        self.last_advert.max(self.heard_local)
+        let now = p::now_unix();
+        let radio = p::trusted_time(self.lastmod, now).unwrap_or(0);
+        p::trusted_time(self.heard_local, now).unwrap_or(0).max(radio)
     }
     pub fn favourite(&self) -> bool {
         self.flags & p::CONTACT_FLAG_FAVOURITE != 0
@@ -444,7 +451,7 @@ impl Session {
     fn book_from_radio(&mut self, key: &[u8; 32]) {
         if let Some(c) = self.contacts.iter().find(|c| &c.key == key) {
             let rec = c.to_rec();
-            let heard = c.heard_local;
+            let heard = c.last_heard();
             self.book_upsert(&rec, heard);
         }
     }
@@ -499,8 +506,12 @@ impl Session {
         } else {
             c.flags &= !p::CONTACT_FLAG_FAVOURITE;
         }
+        // keep the radio's "last heard" as it was (not "just now")
+        if c.lastmod == 0 {
+            c.lastmod = 1;
+        }
         let rec = c.to_rec();
-        let heard = c.heard_local;
+        let heard = c.last_heard();
         let note = if on { "Starred: it stays on the radio" } else { "Star removed" };
         self.enqueue(p::cmd_add_update_contact(&rec), Tag::Note(note));
         self.book_upsert(&rec, heard);
@@ -901,7 +912,7 @@ impl Session {
                     self.contacts_since = most_recent;
                 }
                 // everything on the radio is in the address book too
-                let recs: Vec<(p::ContactRec, u32)> = self.contacts.iter().map(|c| (c.to_rec(), c.heard_local)).collect();
+                let recs: Vec<(p::ContactRec, u32)> = self.contacts.iter().map(|c| (c.to_rec(), c.last_heard())).collect();
                 for (rec, heard) in recs {
                     self.book_upsert(&rec, heard);
                 }
@@ -1162,6 +1173,18 @@ mod tests {
         assert!(reps.iter().any(|c| c.name == "Hilltop Repeater" && c.favourite()), "favourite kept");
         // nothing that was taken off is forgotten
         assert!(s.book.len() >= 70);
+        // repeaters with broken clocks (1970, or months behind) don't leak
+        // into "last heard": the demo radio has been on for at most 20 days
+        let now = p::now_unix();
+        assert!(s.book.values().any(|e| p::clock_looks_wrong(e.last_advert, e.heard, now)), "demo has bad clocks");
+        for (k, e) in &s.book {
+            let t = e.seen(now);
+            assert!(t == 0 || now - t <= 21 * 86_400, "{} {k}: heard {} days ago", e.name, (now - t) / 86_400);
+        }
+        for c in &s.contacts {
+            let t = c.last_heard();
+            assert!(t == 0 || now - t <= 21 * 86_400, "{}: heard {} days ago", c.name, (now - t) / 86_400);
+        }
         assert!(s.contacts.len() <= 60);
         s.close();
     }

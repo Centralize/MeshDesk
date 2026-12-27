@@ -31,6 +31,15 @@ struct MeshNode {
     hops: u8,
     /// when the radio last heard their advert (0 = not since power-on)
     heard: u32,
+    /// how far off their own clock is, in seconds (many never set it)
+    clock: i64,
+}
+
+impl MeshNode {
+    /// the time their own clock puts in an advert
+    fn own_time(&self, now: u32) -> u32 {
+        (now as i64 + self.clock).max(0) as u32
+    }
 }
 
 /// A small contact list, so the "full radio" case is easy to see.
@@ -156,6 +165,7 @@ impl DemoRadio {
                 lon: c.lon,
                 hops,
                 heard: 0,
+                clock: 0,
             })
             .collect();
         mesh.push(MeshNode {
@@ -166,6 +176,7 @@ impl DemoRadio {
             lon: -122.40,
             hops: 3,
             heard: 0,
+            clock: 0,
         });
         // a busy mesh: 110 repeaters spread up to ~95 km away; the first
         // ones fill the radio's list, the rest are only heard over the air
@@ -191,15 +202,25 @@ impl DemoRadio {
             };
             let hops = ((km / 14.0) as u8 + (rnd() % 2) as u8).min(7);
             let ago = 600 + rnd() % (20 * 86_400);
+            // like real meshes: some repeaters never set their clock (it
+            // starts in 1970), some run months behind
+            let clock = match i % 9 {
+                3 => 5_000_000 - now as i64,
+                6 => -285 * 86_400,
+                _ => 0,
+            };
             let mut heard = 0;
             if contacts.len() < DEMO_MAX_CONTACTS {
                 let path = if rnd() % 3 == 0 { -1 } else { hops as i8 };
-                contacts.push(mk(30 + i as u8, ADV_TYPE_REPEATER, path, &name, ago, lat, lon));
+                let mut c = mk(30 + i as u8, ADV_TYPE_REPEATER, path, &name, ago, lat, lon);
+                // the radio stamps lastmod with its own clock; the advert time is theirs
+                c.last_advert = (c.last_advert as i64 + clock).max(0) as u32;
+                contacts.push(c);
                 if ago < 2 * 86_400 {
                     heard = now.saturating_sub(ago);
                 }
             }
-            mesh.push(MeshNode { key, kind: ADV_TYPE_REPEATER, name, lat, lon, hops, heard });
+            mesh.push(MeshNode { key, kind: ADV_TYPE_REPEATER, name, lat, lon, hops, heard, clock });
         }
         let public_secret = [
             0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
@@ -307,10 +328,11 @@ impl DemoRadio {
         let now = self.now();
         let n = &mut self.mesh[idx];
         n.heard = now;
+        let own = n.own_time(now);
         let (key, kind, hops) = (n.key, n.kind, n.hops);
         let (name, lat, lon) = (n.name.clone(), n.lat, n.lon);
         if let Some(c) = self.contacts.iter_mut().find(|c| c.key == key) {
-            c.last_advert = now;
+            c.last_advert = own;
             c.lastmod = now;
             c.name = name;
             c.lat = lat;
@@ -324,7 +346,7 @@ impl DemoRadio {
             path_raw: PATH_NONE,
             path: Vec::new(),
             name,
-            last_advert: now,
+            last_advert: own,
             lat,
             lon,
             lastmod: now,
@@ -545,7 +567,8 @@ impl DemoRadio {
                     last_advert: u32_at(132),
                     lat: u32_at(136) as i32 as f64 / 1e6,
                     lon: u32_at(140) as i32 as f64 / 1e6,
-                    lastmod: now,
+                    // optional last-heard time from the app, else "now"
+                    lastmod: if cmd.len() >= 148 { u32_at(144) } else { now },
                 };
                 if let Some(c) = self.contacts.iter_mut().find(|c| c.key == key) {
                     *c = rec;
