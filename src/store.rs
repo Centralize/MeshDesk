@@ -1,6 +1,7 @@
 //! What the app remembers between runs: connection choices and chat history
 //! (per radio, so two radios never mix their conversations).
 
+use crate::book::BookEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -60,6 +61,11 @@ pub struct Settings {
     pub ble_id: String,
     pub ble_name: String,
     pub ble_pin: String,
+    /// keep at most `tidy_keep` repeaters on the radio, the closest by
+    /// `tidy_by` (0 distance, 1 hops, 2 most recent), automatically if `tidy_auto`
+    pub tidy_auto: bool,
+    pub tidy_keep: u32,
+    pub tidy_by: u8,
 }
 
 impl Default for Settings {
@@ -73,6 +79,9 @@ impl Default for Settings {
             ble_id: String::new(),
             ble_name: String::new(),
             ble_pin: "123456".into(),
+            tidy_auto: false,
+            tidy_keep: 50,
+            tidy_by: 0,
         }
     }
 }
@@ -84,6 +93,10 @@ pub struct Saved {
     /// radio public key (hex) -> conversation key -> conversation
     #[serde(default)]
     pub history: HashMap<String, HashMap<String, Conversation>>,
+    /// radio public key (hex) -> node public key (hex) -> what we know of it;
+    /// includes nodes that are no longer stored on the radio
+    #[serde(default)]
+    pub book: HashMap<String, HashMap<String, BookEntry>>,
 }
 
 pub fn data_file() -> PathBuf {
@@ -126,6 +139,8 @@ mod tests {
         assert_eq!(s.settings.serial_port, "COM5");
         assert_eq!(s.settings.ble_pin, "123456");
         assert!(s.settings.ble_id.is_empty());
+        assert_eq!(s.settings.tidy_keep, 50);
+        assert!(s.book.is_empty());
         assert_eq!(s.history["ab"]["c:cd"].unread, 2);
     }
 }

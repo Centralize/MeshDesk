@@ -26,6 +26,8 @@ pub const CMD_GET_DEVICE_TIME: u8 = 5;
 pub const CMD_SET_DEVICE_TIME: u8 = 6;
 pub const CMD_SEND_SELF_ADVERT: u8 = 7;
 pub const CMD_SET_ADVERT_NAME: u8 = 8;
+/// put a contact (back) on the radio, or update one
+pub const CMD_ADD_UPDATE_CONTACT: u8 = 9;
 pub const CMD_SYNC_NEXT_MESSAGE: u8 = 10;
 pub const CMD_SET_RADIO_PARAMS: u8 = 11;
 pub const CMD_SET_RADIO_TX_POWER: u8 = 12;
@@ -38,6 +40,25 @@ pub const CMD_GET_BATT_AND_STORAGE: u8 = 20;
 pub const CMD_DEVICE_QUERY: u8 = 22;
 pub const CMD_GET_CHANNEL: u8 = 31;
 pub const CMD_SET_CHANNEL: u8 = 32;
+/// first byte: 1 = only add the node types picked with SET_AUTOADD_CONFIG
+pub const CMD_SET_OTHER_PARAMS: u8 = 38;
+/// the route the last advert from a node came by (kept even for nodes
+/// that are not on the radio)
+pub const CMD_GET_ADVERT_PATH: u8 = 42;
+pub const CMD_SET_AUTOADD_CONFIG: u8 = 58;
+pub const CMD_GET_AUTOADD_CONFIG: u8 = 59;
+/// firmware v10+: how many bytes identify each hop in a flood path
+pub const CMD_SET_PATH_HASH_MODE: u8 = 61;
+
+// auto-add config bits (CMD_SET_AUTOADD_CONFIG); the type bits only count
+// when manual add is on, the overwrite bit always
+pub const AUTO_ADD_OVERWRITE_OLDEST: u8 = 0x01;
+pub const AUTO_ADD_CHAT: u8 = 0x02;
+pub const AUTO_ADD_REPEATER: u8 = 0x04;
+pub const AUTO_ADD_ROOM: u8 = 0x08;
+pub const AUTO_ADD_SENSOR: u8 = 0x10;
+/// contact flags bit 0: favourite (never overwritten when the radio is full)
+pub const CONTACT_FLAG_FAVOURITE: u8 = 0x01;
 
 // ---- responses (radio -> app, answer to a command)
 pub const RESP_OK: u8 = 0;
@@ -57,6 +78,8 @@ pub const RESP_DISABLED: u8 = 15;
 pub const RESP_CONTACT_MSG_RECV_V3: u8 = 16;
 pub const RESP_CHANNEL_MSG_RECV_V3: u8 = 17;
 pub const RESP_CHANNEL_INFO: u8 = 18;
+pub const RESP_ADVERT_PATH: u8 = 22;
+pub const RESP_AUTOADD_CONFIG: u8 = 25;
 
 // ---- pushes (radio -> app, any time)
 pub const PUSH_ADVERT: u8 = 0x80;
@@ -249,6 +272,52 @@ pub fn cmd_set_channel(idx: u8, name: &str, secret: &[u8; 16]) -> Vec<u8> {
     v
 }
 
+/// Hop id size for messages this node floods: mode 0 = 1 byte (8-bit),
+/// 1 = 2 bytes (16-bit), 2 = 3 bytes (24-bit). Firmware rejects 3+.
+pub fn cmd_set_path_hash_mode(mode: u8) -> Vec<u8> {
+    vec![CMD_SET_PATH_HASH_MODE, 0, mode.min(2)]
+}
+
+/// Turn the radio's "only add chosen node types" mode on or off. Only the
+/// first parameter is sent, so telemetry and location settings stay as they are.
+pub fn cmd_set_manual_add(manual: bool) -> Vec<u8> {
+    vec![CMD_SET_OTHER_PARAMS, manual as u8]
+}
+
+/// `max_hops`: 0 = no limit, otherwise the radio adds new nodes only when
+/// their advert came over fewer than `max_hops` hops (1 = direct only).
+pub fn cmd_set_autoadd(config: u8, max_hops: u8) -> Vec<u8> {
+    vec![CMD_SET_AUTOADD_CONFIG, config, max_hops.min(64)]
+}
+
+pub fn cmd_get_advert_path(pub_key: &[u8; 32]) -> Vec<u8> {
+    let mut v = vec![CMD_GET_ADVERT_PATH, 0];
+    v.extend_from_slice(pub_key);
+    v
+}
+
+/// Put a contact on the radio exactly as it was read (route included).
+/// The radio stamps it with its own clock, so it counts as fresh.
+pub fn cmd_add_update_contact(c: &ContactRec) -> Vec<u8> {
+    let mut v = vec![CMD_ADD_UPDATE_CONTACT];
+    v.extend_from_slice(&c.pub_key);
+    v.push(c.kind);
+    v.push(c.flags);
+    v.push(c.path_raw);
+    let mut path = [0u8; MAX_PATH_SIZE];
+    let n = c.path.len().min(MAX_PATH_SIZE);
+    path[..n].copy_from_slice(&c.path[..n]);
+    v.extend_from_slice(&path);
+    let mut name = [0u8; 32];
+    let nb = truncate_utf8(&c.name, 31).as_bytes();
+    name[..nb.len()].copy_from_slice(nb);
+    v.extend_from_slice(&name);
+    v.extend_from_slice(&c.last_advert.to_le_bytes());
+    v.extend_from_slice(&((c.lat * 1e6).round() as i32).to_le_bytes());
+    v.extend_from_slice(&((c.lon * 1e6).round() as i32).to_le_bytes());
+    v
+}
+
 pub fn cmd_reboot() -> Vec<u8> {
     let mut v = vec![CMD_REBOOT];
     v.extend_from_slice(b"reboot");
@@ -270,6 +339,9 @@ pub struct SelfInfo {
     pub sf: u8,
     pub cr: u8,
     pub name: String,
+    /// bit 0 set: the radio only adds the node types chosen in its
+    /// auto-add config (otherwise it adds every node it hears)
+    pub manual_add: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -282,15 +354,20 @@ pub struct DeviceInfo {
     pub version: String,
     /// v9+: whether the node also repeats packets for others
     pub repeat: Option<bool>,
+    /// v10+: hop id size mode (0 = 1 byte, 1 = 2 bytes, 2 = 3 bytes)
+    pub path_hash_mode: Option<u8>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ContactRec {
     pub pub_key: [u8; 32],
     pub kind: u8,
     pub flags: u8,
-    /// -1 means "no known path, messages flood"
+    /// hops on the stored route; -1 means "no known path, messages flood"
     pub out_path_len: i8,
+    /// the route as the radio stores it: raw path-length byte and its bytes
+    pub path_raw: u8,
+    pub path: Vec<u8>,
     pub name: String,
     pub last_advert: u32,
     pub lat: f64,
@@ -334,6 +411,10 @@ pub enum Frame {
     PushNewAdvert(ContactRec),
     PushContactDeleted([u8; 32]),
     PushContactsFull,
+    /// which node types the radio adds by itself, and the hop limit
+    AutoAddConfig { config: u8, max_hops: u8 },
+    /// route of the last advert heard from the node that was asked about
+    AdvertPath { recv_ts: u32, path_len: u8 },
     Unknown(u8),
 }
 
@@ -402,18 +483,52 @@ fn c_string(s: &[u8]) -> String {
     String::from_utf8_lossy(&s[..end]).into_owned()
 }
 
+/// A MeshCore "path length" byte is not a plain count: the low 6 bits are
+/// the number of hops and the top 2 bits are (bytes per hop id - 1), set
+/// when the mesh uses 2- or 3-byte hop ids. 0xFF means "no path" (direct
+/// message, or no route known yet).
+pub const PATH_NONE: u8 = 0xFF;
+
+/// Number of hops in a path-length byte, None for 0xFF.
+pub fn path_hops(path_len: u8) -> Option<u8> {
+    if path_len == PATH_NONE {
+        None
+    } else {
+        Some(path_len & 63)
+    }
+}
+
+/// Bytes per hop id (1..=3) in a path-length byte.
+pub fn path_hash_size(path_len: u8) -> u8 {
+    (path_len >> 6) + 1
+}
+
 fn parse_contact(r: &mut Rd) -> Option<ContactRec> {
     let pub_key = r.key()?;
     let kind = r.u8()?;
     let flags = r.u8()?;
-    let out_path_len = r.u8()? as i8;
-    r.bytes(MAX_PATH_SIZE)?;
+    let path_raw = r.u8()?;
+    let out_path_len = match path_hops(path_raw) {
+        Some(n) => n as i8,
+        None => -1,
+    };
+    let all = r.bytes(MAX_PATH_SIZE)?;
+    let used = path_byte_len(path_raw).min(MAX_PATH_SIZE);
+    let path = all[..used].to_vec();
     let name = r.cstr(32)?;
     let last_advert = r.u32()?;
     let lat = r.i32()? as f64 / 1e6;
     let lon = r.i32()? as f64 / 1e6;
     let lastmod = r.u32().unwrap_or(0);
-    Some(ContactRec { pub_key, kind, flags, out_path_len, name, last_advert, lat, lon, lastmod })
+    Some(ContactRec { pub_key, kind, flags, out_path_len, path_raw, path, name, last_advert, lat, lon, lastmod })
+}
+
+/// How many route bytes a path-length byte stands for.
+pub fn path_byte_len(path_len: u8) -> usize {
+    match path_hops(path_len) {
+        Some(n) => n as usize * path_hash_size(path_len) as usize,
+        None => 0,
+    }
 }
 
 fn parse_msg(r: &mut Rd, channel_msg: bool, v3: bool) -> Option<IncomingMsg> {
@@ -439,7 +554,7 @@ fn parse_msg(r: &mut Rd, channel_msg: bool, v3: bool) -> Option<IncomingMsg> {
     Some(IncomingMsg {
         channel,
         key_prefix,
-        hops: if path_len == 0xFF { None } else { Some(path_len) },
+        hops: path_hops(path_len),
         txt_type,
         sender_ts,
         snr,
@@ -466,7 +581,7 @@ pub fn parse(frame: &[u8]) -> Option<Frame> {
             let _multi_acks = r.u8()?;
             let _loc_policy = r.u8()?;
             let _telemetry = r.u8()?;
-            let _manual_add = r.u8()?;
+            let manual_add = r.u8()?;
             let freq = r.u32()?;
             let bw = r.u32()?;
             let sf = r.u8()?;
@@ -484,7 +599,13 @@ pub fn parse(frame: &[u8]) -> Option<Frame> {
                 sf,
                 cr,
                 name,
+                manual_add,
             })
+        }
+        RESP_AUTOADD_CONFIG => Frame::AutoAddConfig { config: r.u8()?, max_hops: r.u8().unwrap_or(0) },
+        RESP_ADVERT_PATH => {
+            let recv_ts = r.u32()?;
+            Frame::AdvertPath { recv_ts, path_len: r.u8()? }
         }
         RESP_SENT => Frame::Sent {
             flood: r.u8()? != 0,
@@ -511,7 +632,17 @@ pub fn parse(frame: &[u8]) -> Option<Frame> {
             let manufacturer = r.cstr(40).unwrap_or_default();
             let version = r.cstr(20).unwrap_or_default();
             let repeat = r.u8().map(|v| v != 0);
-            Frame::DeviceInfo(DeviceInfo { firmware_ver, max_contacts, max_channels, build_date, manufacturer, version, repeat })
+            let path_hash_mode = r.u8();
+            Frame::DeviceInfo(DeviceInfo {
+                firmware_ver,
+                max_contacts,
+                max_channels,
+                build_date,
+                manufacturer,
+                version,
+                repeat,
+                path_hash_mode,
+            })
         }
         RESP_DISABLED => Frame::Disabled,
         RESP_CHANNEL_INFO => {
@@ -565,6 +696,12 @@ pub fn code_name(code: u8, to_radio: bool) -> &'static str {
             CMD_DEVICE_QUERY => "DEVICE_QUERY",
             CMD_GET_CHANNEL => "GET_CHANNEL",
             CMD_SET_CHANNEL => "SET_CHANNEL",
+            CMD_SET_PATH_HASH_MODE => "SET_PATH_HASH_MODE",
+            CMD_ADD_UPDATE_CONTACT => "ADD_UPDATE_CONTACT",
+            CMD_SET_OTHER_PARAMS => "SET_OTHER_PARAMS",
+            CMD_GET_ADVERT_PATH => "GET_ADVERT_PATH",
+            CMD_SET_AUTOADD_CONFIG => "SET_AUTOADD_CONFIG",
+            CMD_GET_AUTOADD_CONFIG => "GET_AUTOADD_CONFIG",
             _ => "CMD?",
         }
     } else {
@@ -584,6 +721,8 @@ pub fn code_name(code: u8, to_radio: bool) -> &'static str {
             RESP_DEVICE_INFO => "DEVICE_INFO",
             RESP_DISABLED => "DISABLED",
             RESP_CHANNEL_INFO => "CHANNEL_INFO",
+            RESP_ADVERT_PATH => "ADVERT_PATH",
+            RESP_AUTOADD_CONFIG => "AUTOADD_CONFIG",
             PUSH_ADVERT => "PUSH_ADVERT",
             PUSH_PATH_UPDATED => "PUSH_PATH_UPDATED",
             PUSH_SEND_CONFIRMED => "PUSH_SEND_CONFIRMED",
@@ -675,5 +814,57 @@ mod tests {
         let key = [7u8; 32];
         let f = cmd_send_txt(0, 0x01020304, &key, "hi");
         assert_eq!(f, vec![2, 0, 0, 4, 3, 2, 1, 7, 7, 7, 7, 7, 7, b'h', b'i']);
+    }
+
+    #[test]
+    fn hop_id_size_set_and_read_back() {
+        assert_eq!(cmd_set_path_hash_mode(1), vec![CMD_SET_PATH_HASH_MODE, 0, 1]);
+        assert_eq!(cmd_set_path_hash_mode(9), vec![CMD_SET_PATH_HASH_MODE, 0, 2]);
+        let mut radio = crate::demo::DemoRadio::new();
+        let r = radio.handle(&cmd_set_path_hash_mode(2));
+        assert!(matches!(parse(&r[0]), Some(Frame::Ok)));
+        let r = radio.handle(&cmd_device_query());
+        let Some(Frame::DeviceInfo(d)) = parse(&r[0]) else { panic!("no device info") };
+        assert_eq!(d.firmware_ver, 10);
+        assert_eq!(d.path_hash_mode, Some(2));
+        assert_eq!(d.repeat, Some(false));
+        // the radio refuses sizes above 3 bytes
+        let r = radio.handle(&[CMD_SET_PATH_HASH_MODE, 0, 3]);
+        assert!(matches!(parse(&r[0]), Some(Frame::Err(6))));
+    }
+
+    #[test]
+    fn hop_count_ignores_hash_size_bits() {
+        assert_eq!(path_hops(0xFF), None);
+        assert_eq!(path_hops(3), Some(3)); // 1-byte hop ids
+        assert_eq!(path_hops(0x43), Some(3)); // 2-byte hop ids
+        assert_eq!(path_hops(0x82), Some(2)); // 3-byte hop ids
+        assert_eq!(path_hash_size(0x43), 2);
+
+        // channel message that came 2 hops with 2-byte hop ids
+        let mut f = vec![RESP_CHANNEL_MSG_RECV_V3, 20, 0, 0, 1, 0x42, TXT_TYPE_PLAIN, 1, 2, 3, 4];
+        f.extend_from_slice(b"Ann: hi");
+        let Some(Frame::Message(m)) = parse(&f) else { panic!("not a message") };
+        assert_eq!(m.hops, Some(2));
+        assert_eq!(m.channel, Some(1));
+
+        // direct message (no path)
+        let mut f = vec![RESP_CONTACT_MSG_RECV_V3, 20, 0, 0, 1, 2, 3, 4, 5, 6, 0xFF, TXT_TYPE_PLAIN, 1, 2, 3, 4];
+        f.extend_from_slice(b"hi");
+        let Some(Frame::Message(m)) = parse(&f) else { panic!("not a message") };
+        assert_eq!(m.hops, None);
+
+        // contact whose route is 4 hops with 3-byte hop ids
+        let mut c = vec![RESP_CONTACT];
+        c.extend_from_slice(&[9u8; 32]);
+        c.extend_from_slice(&[1, 0, 0x84]);
+        c.extend_from_slice(&[0u8; MAX_PATH_SIZE]);
+        let mut name = [0u8; 32];
+        name[..3].copy_from_slice(b"Bob");
+        c.extend_from_slice(&name);
+        c.extend_from_slice(&[0u8; 12]);
+        let Some(Frame::Contact(rec)) = parse(&c) else { panic!("not a contact") };
+        assert_eq!(rec.out_path_len, 4);
+        assert_eq!(rec.name, "Bob");
     }
 }

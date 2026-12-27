@@ -9,12 +9,52 @@ use std::time::{Duration, Instant};
 struct DemoContact {
     key: [u8; 32],
     kind: u8,
-    path_len: i8,
+    flags: u8,
+    /// path length byte as the firmware stores it (0xFF = no path yet)
+    path_raw: u8,
+    path: Vec<u8>,
     name: String,
     last_advert: u32,
     lat: f64,
     lon: f64,
     lastmod: u32,
+}
+
+/// Somebody out on the mesh, whether or not the radio keeps them.
+struct MeshNode {
+    key: [u8; 32],
+    kind: u8,
+    name: String,
+    lat: f64,
+    lon: f64,
+    /// hops their adverts take to reach us
+    hops: u8,
+    /// when the radio last heard their advert (0 = not since power-on)
+    heard: u32,
+}
+
+/// A small contact list, so the "full radio" case is easy to see.
+const DEMO_MAX_CONTACTS: usize = 60;
+
+const PLACES: &[&str] = &[
+    "North Ridge", "Cedar Hill", "Bay View", "Pine Lake", "Old Mill", "Stone Bridge", "Fern Valley", "Eagle Bluff",
+    "Creekside", "Summit", "Oak Field", "Lighthouse", "Church Spire", "Grain Silo", "Windmill", "Harbor Crane",
+    "Forest Edge", "Moorland", "Dune Top", "Fjord", "Island", "Old Station",
+];
+const SUFFIXES: &[&str] = &["Repeater", "RPT", "Relay", "Mast", "Node"];
+
+fn fake_path(key: &[u8; 32], n: usize) -> Vec<u8> {
+    (0..n).map(|i| key[(i + 3) % 32] ^ 0x5A).collect()
+}
+
+fn auto_add_bit(kind: u8) -> u8 {
+    match kind {
+        ADV_TYPE_CHAT => AUTO_ADD_CHAT,
+        ADV_TYPE_REPEATER => AUTO_ADD_REPEATER,
+        ADV_TYPE_ROOM => AUTO_ADD_ROOM,
+        ADV_TYPE_SENSOR => AUTO_ADD_SENSOR,
+        _ => 0,
+    }
 }
 
 struct Timed {
@@ -41,6 +81,17 @@ pub struct DemoRadio {
     next_chatter: Instant,
     chatter_idx: usize,
     clock_offset: i64,
+    /// hop id size mode (0 = 1 byte, 1 = 2 bytes, 2 = 3 bytes)
+    hash_mode: u8,
+    /// everyone out there, saved on the radio or not
+    mesh: Vec<MeshNode>,
+    /// bit 0 set = only save the types picked in `autoadd`
+    manual_add: u8,
+    autoadd: u8,
+    autoadd_hops: u8,
+    next_advert: Instant,
+    /// adverts still to come in the busy burst after power-on
+    burst: usize,
 }
 
 const CHATTER: &[(&str, &str)] = &[
@@ -67,17 +118,23 @@ fn key_from(seed: u8) -> [u8; 32] {
 impl DemoRadio {
     pub fn new() -> Self {
         let now = now_unix();
-        let mk = |seed: u8, kind: u8, path: i8, name: &str, ago: u32, lat: f64, lon: f64| DemoContact {
-            key: key_from(seed),
-            kind,
-            path_len: path,
-            name: name.to_string(),
-            last_advert: now.saturating_sub(ago),
-            lat,
-            lon,
-            lastmod: now.saturating_sub(ago),
+        let (base_lat, base_lon) = (47.6097, -122.3331);
+        let mk = |seed: u8, kind: u8, path: i8, name: &str, ago: u32, lat: f64, lon: f64| {
+            let key = key_from(seed);
+            DemoContact {
+                key,
+                kind,
+                flags: 0,
+                path_raw: if path < 0 { PATH_NONE } else { path as u8 },
+                path: fake_path(&key, path.max(0) as usize),
+                name: name.to_string(),
+                last_advert: now.saturating_sub(ago),
+                lat,
+                lon,
+                lastmod: now.saturating_sub(ago),
+            }
         };
-        let contacts = vec![
+        let mut contacts = vec![
             mk(1, ADV_TYPE_CHAT, 1, "Ridge Hiker", 240, 47.6205, -122.3493),
             mk(2, ADV_TYPE_CHAT, 2, "Harbor Node", 1800, 47.6026, -122.3393),
             mk(3, ADV_TYPE_CHAT, -1, "Maple Base", 7200, 47.6588, -122.3130),
@@ -86,6 +143,64 @@ impl DemoRadio {
             mk(6, ADV_TYPE_ROOM, 2, "Community Room", 5400, 0.0, 0.0),
             mk(7, ADV_TYPE_SENSOR, 1, "Garden Sensor", 900, 47.6500, -122.3400),
         ];
+        // the hilltop repeater is a favourite, so the radio never drops it
+        contacts[3].flags = CONTACT_FLAG_FAVOURITE;
+        let mut mesh: Vec<MeshNode> = contacts
+            .iter()
+            .zip([1u8, 2, 3, 0, 1, 2, 1])
+            .map(|(c, hops)| MeshNode {
+                key: c.key,
+                kind: c.kind,
+                name: c.name.clone(),
+                lat: c.lat,
+                lon: c.lon,
+                hops,
+                heard: 0,
+            })
+            .collect();
+        mesh.push(MeshNode {
+            key: key_from(20),
+            kind: ADV_TYPE_CHAT,
+            name: "Valley Wanderer".into(),
+            lat: 47.58,
+            lon: -122.40,
+            hops: 3,
+            heard: 0,
+        });
+        // a busy mesh: 110 repeaters spread up to ~95 km away; the first
+        // ones fill the radio's list, the rest are only heard over the air
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32
+        };
+        for i in 0..PLACES.len() * SUFFIXES.len() {
+            let key = key_from(30 + i as u8);
+            let name = format!("{} {}", PLACES[i % PLACES.len()], SUFFIXES[i / PLACES.len()]);
+            let km = 1.5 + (rnd() % 935) as f64 / 10.0;
+            let bearing = (rnd() % 360) as f64 * std::f64::consts::PI / 180.0;
+            let (lat, lon) = if rnd() % 12 == 0 {
+                (0.0, 0.0) // never shared a location
+            } else {
+                (
+                    base_lat + km * bearing.cos() / 111.0,
+                    base_lon + km * bearing.sin() / (111.0 * base_lat.to_radians().cos()),
+                )
+            };
+            let hops = ((km / 14.0) as u8 + (rnd() % 2) as u8).min(7);
+            let ago = 600 + rnd() % (20 * 86_400);
+            let mut heard = 0;
+            if contacts.len() < DEMO_MAX_CONTACTS {
+                let path = if rnd() % 3 == 0 { -1 } else { hops as i8 };
+                contacts.push(mk(30 + i as u8, ADV_TYPE_REPEATER, path, &name, ago, lat, lon));
+                if ago < 2 * 86_400 {
+                    heard = now.saturating_sub(ago);
+                }
+            }
+            mesh.push(MeshNode { key, kind: ADV_TYPE_REPEATER, name, lat, lon, hops, heard });
+        }
         let public_secret = [
             0x8b, 0x33, 0x87, 0xe9, 0xc5, 0xcd, 0xea, 0x6a, 0xc9, 0xe5, 0xed, 0xba, 0xa1, 0x15, 0xcd, 0x72,
         ];
@@ -97,8 +212,8 @@ impl DemoRadio {
             sf: 8,
             cr: 8,
             tx_power: 22,
-            lat: 47.6097,
-            lon: -122.3331,
+            lat: base_lat,
+            lon: base_lon,
             contacts,
             channels: vec![
                 ("Public".into(), public_secret),
@@ -110,6 +225,13 @@ impl DemoRadio {
             next_chatter: Instant::now() + Duration::from_millis(1500),
             chatter_idx: 0,
             clock_offset: -40,
+            hash_mode: 0,
+            mesh,
+            manual_add: 0,
+            autoadd: 0,
+            autoadd_hops: 0,
+            next_advert: Instant::now() + Duration::from_millis(900),
+            burst: 40,
         };
         // messages that arrived while no app was connected
         r.queue_contact_msg(1, "Morning! Made it to the summit, signal is great up here.", now.saturating_sub(3000), Some(1), 6.25);
@@ -137,9 +259,12 @@ impl DemoRadio {
         let mut v = vec![code];
         v.extend_from_slice(&c.key);
         v.push(c.kind);
-        v.push(0); // flags
-        v.push(c.path_len as u8);
-        v.extend_from_slice(&[0u8; MAX_PATH_SIZE]);
+        v.push(c.flags);
+        v.push(c.path_raw);
+        let mut path = [0u8; MAX_PATH_SIZE];
+        let n = c.path.len().min(MAX_PATH_SIZE);
+        path[..n].copy_from_slice(&c.path[..n]);
+        v.extend_from_slice(&path);
         let mut name = [0u8; 32];
         let nb = truncate_utf8(&c.name, 31).as_bytes();
         name[..nb.len()].copy_from_slice(nb);
@@ -149,6 +274,78 @@ impl DemoRadio {
         v.extend_from_slice(&((c.lon * 1e6) as i32).to_le_bytes());
         v.extend_from_slice(&c.lastmod.to_le_bytes());
         v
+    }
+
+    fn key_frame(code: u8, key: &[u8; 32]) -> Vec<u8> {
+        let mut v = vec![code];
+        v.extend_from_slice(key);
+        v
+    }
+
+    /// Find a free slot like the firmware does: a free one, or (if allowed)
+    /// the oldest non-favourite. Some(Some(key)) = that key was dropped.
+    fn make_room(&mut self) -> Option<Option<[u8; 32]>> {
+        if self.contacts.len() < DEMO_MAX_CONTACTS {
+            return Some(None);
+        }
+        if self.autoadd & AUTO_ADD_OVERWRITE_OLDEST == 0 {
+            return None;
+        }
+        let i = self
+            .contacts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.flags & CONTACT_FLAG_FAVOURITE == 0)
+            .min_by_key(|(_, c)| c.lastmod)
+            .map(|(i, _)| i)?;
+        Some(Some(self.contacts.remove(i).key))
+    }
+
+    /// One advert arrives from the mesh; answer the app the way the
+    /// firmware's onAdvertRecv does.
+    fn hear_advert(&mut self, idx: usize) -> Vec<Vec<u8>> {
+        let now = self.now();
+        let n = &mut self.mesh[idx];
+        n.heard = now;
+        let (key, kind, hops) = (n.key, n.kind, n.hops);
+        let (name, lat, lon) = (n.name.clone(), n.lat, n.lon);
+        if let Some(c) = self.contacts.iter_mut().find(|c| c.key == key) {
+            c.last_advert = now;
+            c.lastmod = now;
+            c.name = name;
+            c.lat = lat;
+            c.lon = lon;
+            return vec![Self::key_frame(PUSH_ADVERT, &key)];
+        }
+        let fresh = DemoContact {
+            key,
+            kind,
+            flags: 0,
+            path_raw: PATH_NONE,
+            path: Vec::new(),
+            name,
+            last_advert: now,
+            lat,
+            lon,
+            lastmod: now,
+        };
+        let wanted = self.manual_add & 1 == 0 || self.autoadd & auto_add_bit(kind) != 0;
+        let near = self.autoadd_hops == 0 || hops < self.autoadd_hops;
+        if !wanted || !near {
+            return vec![Self::contact_frame(PUSH_NEW_ADVERT, &fresh)];
+        }
+        match self.make_room() {
+            Some(dropped) => {
+                let mut out = Vec::new();
+                if let Some(k) = dropped {
+                    out.push(Self::key_frame(PUSH_CONTACT_DELETED, &k));
+                }
+                self.contacts.push(fresh);
+                out.push(Self::key_frame(PUSH_ADVERT, &key));
+                out
+            }
+            None => vec![Self::contact_frame(PUSH_NEW_ADVERT, &fresh), vec![PUSH_CONTACTS_FULL]],
+        }
     }
 
     fn contact_msg_frame(&self, seed: u8, text: &str, ts: u32, hops: Option<u8>, snr: f32) -> Vec<u8> {
@@ -200,7 +397,8 @@ impl DemoRadio {
         let err = |e: u8| vec![vec![RESP_ERR, e]];
         match code {
             CMD_DEVICE_QUERY => {
-                let mut v = vec![RESP_DEVICE_INFO, 8, 175, 8];
+                // protocol v10: device info ends with repeat + hop id size
+                let mut v = vec![RESP_DEVICE_INFO, 10, (DEMO_MAX_CONTACTS / 2) as u8, 8];
                 v.extend_from_slice(&123456u32.to_le_bytes());
                 let mut date = [0u8; 12];
                 date[..11].copy_from_slice(b"01 Nov 2026");
@@ -211,16 +409,24 @@ impl DemoRadio {
                 let mut ver = [0u8; 20];
                 ver[..9].copy_from_slice(b"demo-1.0 ");
                 v.extend_from_slice(&ver);
-                v.push(0);
-                v.push(0);
+                v.push(0); // not repeating
+                v.push(self.hash_mode);
                 vec![v]
+            }
+            CMD_SET_PATH_HASH_MODE if cmd.len() >= 3 && cmd[1] == 0 => {
+                if cmd[2] >= 3 {
+                    return err(6);
+                }
+                self.hash_mode = cmd[2];
+                ok()
             }
             CMD_APP_START => {
                 let mut v = vec![RESP_SELF_INFO, ADV_TYPE_CHAT, self.tx_power as u8, 22];
                 v.extend_from_slice(&self.key);
                 v.extend_from_slice(&((self.lat * 1e6) as i32).to_le_bytes());
                 v.extend_from_slice(&((self.lon * 1e6) as i32).to_le_bytes());
-                v.extend_from_slice(&[0, 1, 0, 0]);
+                // multi acks, location policy, telemetry, manual add
+                v.extend_from_slice(&[0, 1, 0, self.manual_add]);
                 v.extend_from_slice(&((self.freq_mhz * 1000.0).round() as u32).to_le_bytes());
                 v.extend_from_slice(&((self.bw_khz * 1000.0).round() as u32).to_le_bytes());
                 v.push(self.sf);
@@ -305,7 +511,8 @@ impl DemoRadio {
             CMD_RESET_PATH if cmd.len() >= 33 => {
                 match self.contacts.iter_mut().find(|c| c.key[..] == cmd[1..33]) {
                     Some(c) => {
-                        c.path_len = -1;
+                        c.path_raw = PATH_NONE;
+                        c.path.clear();
                         ok()
                     }
                     None => err(2),
@@ -315,6 +522,68 @@ impl DemoRadio {
                 let before = self.contacts.len();
                 self.contacts.retain(|c| c.key[..] != cmd[1..33]);
                 if self.contacts.len() < before { ok() } else { err(2) }
+            }
+            CMD_ADD_UPDATE_CONTACT if cmd.len() >= 144 => {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&cmd[1..33]);
+                let path_raw = cmd[35];
+                let plen = path_byte_len(path_raw).min(MAX_PATH_SIZE);
+                let name = {
+                    let s = &cmd[100..132];
+                    let end = s.iter().position(|&c| c == 0).unwrap_or(32);
+                    String::from_utf8_lossy(&s[..end]).into_owned()
+                };
+                let u32_at = |i: usize| u32::from_le_bytes([cmd[i], cmd[i + 1], cmd[i + 2], cmd[i + 3]]);
+                let now = self.now();
+                let rec = DemoContact {
+                    key,
+                    kind: cmd[33],
+                    flags: cmd[34],
+                    path_raw,
+                    path: cmd[36..36 + plen].to_vec(),
+                    name,
+                    last_advert: u32_at(132),
+                    lat: u32_at(136) as i32 as f64 / 1e6,
+                    lon: u32_at(140) as i32 as f64 / 1e6,
+                    lastmod: now,
+                };
+                if let Some(c) = self.contacts.iter_mut().find(|c| c.key == key) {
+                    *c = rec;
+                    return ok();
+                }
+                match self.make_room() {
+                    Some(dropped) => {
+                        self.contacts.push(rec);
+                        let mut out = Vec::new();
+                        if let Some(k) = dropped {
+                            out.push(Self::key_frame(PUSH_CONTACT_DELETED, &k));
+                        }
+                        out.push(vec![RESP_OK]);
+                        out
+                    }
+                    None => err(3), // table full
+                }
+            }
+            CMD_SET_OTHER_PARAMS if cmd.len() >= 2 => {
+                self.manual_add = cmd[1];
+                ok()
+            }
+            CMD_SET_AUTOADD_CONFIG if cmd.len() >= 2 => {
+                self.autoadd = cmd[1];
+                self.autoadd_hops = cmd.get(2).copied().unwrap_or(0).min(64);
+                ok()
+            }
+            CMD_GET_AUTOADD_CONFIG => vec![vec![RESP_AUTOADD_CONFIG, self.autoadd, self.autoadd_hops]],
+            CMD_GET_ADVERT_PATH if cmd.len() >= 34 => {
+                let Some(n) = self.mesh.iter().find(|n| n.heard > 0 && n.key[..] == cmd[2..34]) else {
+                    return err(2);
+                };
+                let size = self.hash_mode as usize + 1;
+                let mut v = vec![RESP_ADVERT_PATH];
+                v.extend_from_slice(&n.heard.to_le_bytes());
+                v.push((self.hash_mode << 6) | n.hops);
+                v.extend_from_slice(&fake_path(&n.key, n.hops as usize * size));
+                vec![v]
             }
             CMD_SHARE_CONTACT => ok(),
             CMD_GET_BATT_AND_STORAGE => {
@@ -363,7 +632,7 @@ impl DemoRadio {
                 let Some(pos) = self.contacts.iter().position(|c| &c.key[..6] == prefix) else {
                     return err(2);
                 };
-                let flood = self.contacts[pos].path_len < 0;
+                let flood = self.contacts[pos].path_raw == PATH_NONE;
                 let ack = self.rand();
                 let trip = 900 + (self.rand() % 1800) as u64;
                 let mut sent = vec![RESP_SENT, flood as u8];
@@ -375,7 +644,10 @@ impl DemoRadio {
                 self.schedule(trip, confirm, false);
                 if flood {
                     // a flood reply teaches the radio a direct path
-                    self.contacts[pos].path_len = 2;
+                    let size = self.hash_mode as usize + 1;
+                    let c = &mut self.contacts[pos];
+                    c.path_raw = (self.hash_mode << 6) | 2;
+                    c.path = fake_path(&c.key, 2 * size);
                     let mut p = vec![PUSH_PATH_UPDATED];
                     p.extend_from_slice(&self.contacts[pos].key);
                     self.schedule(trip + 50, p, false);
@@ -428,34 +700,35 @@ impl DemoRadio {
             self.next_chatter = now + Duration::from_millis(9000 + (self.rand() % 9000) as u64);
             let (who, text) = CHATTER[self.chatter_idx % CHATTER.len()];
             self.chatter_idx += 1;
-            let hops = 1 + (self.rand() % 3) as u8;
+            // path byte as real meshes with 2-byte hop ids send it:
+            // top bits = id size - 1, low 6 bits = hop count
+            let hops = 0x40 | (1 + (self.rand() % 3) as u8);
             let snr = (self.rand() % 40) as f32 / 4.0 - 3.0;
             let f = Self::channel_msg_frame(0, &format!("{who}: {text}"), self.now(), hops, snr);
             out.push(self.rx_log());
             self.offline.push_back(f);
             out.push(vec![PUSH_MSG_WAITING]);
-            // every few rounds someone new shows up, or an old friend re-adverts
-            if self.chatter_idx == 2 && self.contacts.len() < 12 {
-                let c = DemoContact {
-                    key: key_from(20),
-                    kind: ADV_TYPE_CHAT,
-                    path_len: 3,
-                    name: "Valley Wanderer".into(),
-                    last_advert: self.now(),
-                    lat: 47.58,
-                    lon: -122.40,
-                    lastmod: self.now(),
+            // a new person shows up after a little while
+            if self.chatter_idx == 2 {
+                if let Some(i) = self.mesh.iter().position(|n| n.key == key_from(20)) {
+                    out.extend(self.hear_advert(i));
+                }
+            }
+        }
+        // a busy mesh: lots of adverts right after power-on, then a steady trickle
+        if now >= self.next_advert && !self.mesh.is_empty() {
+            let count = if self.burst > 0 { self.burst.min(4) } else { 1 };
+            self.burst -= count.min(self.burst);
+            let wait = if self.burst > 0 { 100 } else { 3000 + (self.rand() % 5000) as u64 };
+            self.next_advert = now + Duration::from_millis(wait);
+            for _ in 0..count {
+                let unheard: Vec<usize> = (0..self.mesh.len()).filter(|&i| self.mesh[i].heard == 0).collect();
+                let i = if !unheard.is_empty() && self.rand() % 4 != 0 {
+                    unheard[self.rand() as usize % unheard.len()]
+                } else {
+                    self.rand() as usize % self.mesh.len()
                 };
-                out.push(Self::contact_frame(PUSH_NEW_ADVERT, &c));
-                self.contacts.push(c);
-            } else if self.chatter_idx % 3 == 0 {
-                let i = (self.rand() as usize) % self.contacts.len();
-                let t = self.now();
-                self.contacts[i].last_advert = t;
-                self.contacts[i].lastmod = t;
-                let mut v = vec![PUSH_ADVERT];
-                v.extend_from_slice(&self.contacts[i].key);
-                out.push(v);
+                out.extend(self.hear_advert(i));
             }
         }
         out
@@ -470,5 +743,65 @@ fn demo_reply(text: &str) -> String {
         "Good question, I'll check and get back to you.".into()
     } else {
         format!("Got it: \"{}\"", truncate_utf8(text, 60))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn codes(frames: &[Vec<u8>]) -> Vec<u8> {
+        frames.iter().map(|f| f[0]).collect()
+    }
+
+    fn strangers(r: &DemoRadio) -> Vec<usize> {
+        (0..r.mesh.len())
+            .filter(|&i| r.mesh[i].kind == ADV_TYPE_REPEATER && !r.contacts.iter().any(|c| c.key == r.mesh[i].key))
+            .collect()
+    }
+
+    #[test]
+    fn full_radio_follows_the_firmware_rules() {
+        let mut r = DemoRadio::new();
+        assert_eq!(r.contacts.len(), DEMO_MAX_CONTACTS);
+        let out = strangers(&r);
+        // full and no overwrite: reported to the app, not saved
+        assert_eq!(codes(&r.hear_advert(out[0])), vec![PUSH_NEW_ADVERT, PUSH_CONTACTS_FULL]);
+        // adding one by hand is refused as "table full"
+        let rec = ContactRec {
+            pub_key: r.mesh[out[0]].key,
+            kind: ADV_TYPE_REPEATER,
+            path_raw: PATH_NONE,
+            name: "By hand".into(),
+            ..Default::default()
+        };
+        assert_eq!(r.handle(&cmd_add_update_contact(&rec)), vec![vec![RESP_ERR, 3]]);
+        // with overwrite on, the oldest non-favourite makes room
+        assert_eq!(r.handle(&cmd_set_autoadd(AUTO_ADD_OVERWRITE_OLDEST, 0)), vec![vec![RESP_OK]]);
+        assert_eq!(codes(&r.hear_advert(out[1])), vec![PUSH_CONTACT_DELETED, PUSH_ADVERT]);
+        assert_eq!(r.contacts.len(), DEMO_MAX_CONTACTS);
+        assert!(r.contacts.iter().any(|c| c.flags & CONTACT_FLAG_FAVOURITE != 0), "favourite stays");
+        // remove one, then adding by hand works and comes back in the list
+        let gone = r.contacts.iter().find(|c| c.kind == ADV_TYPE_REPEATER && c.flags == 0).unwrap().key;
+        let mut rm = vec![CMD_REMOVE_CONTACT];
+        rm.extend_from_slice(&gone);
+        assert_eq!(r.handle(&rm), vec![vec![RESP_OK]]);
+        assert_eq!(r.handle(&cmd_add_update_contact(&rec)), vec![vec![RESP_OK]]);
+        assert!(r.contacts.iter().any(|c| c.name == "By hand"));
+        // only people are saved now, and only within 2 hops
+        r.handle(&cmd_set_manual_add(true));
+        r.handle(&cmd_set_autoadd(AUTO_ADD_CHAT, 2));
+        assert_eq!(r.handle(&[CMD_GET_AUTOADD_CONFIG]), vec![vec![RESP_AUTOADD_CONFIG, AUTO_ADD_CHAT, 2]]);
+        let next = strangers(&r)[0];
+        assert_eq!(codes(&r.hear_advert(next)), vec![PUSH_NEW_ADVERT]);
+        // and the radio remembers how that advert travelled
+        let key = r.mesh[next].key;
+        let resp = r.handle(&cmd_get_advert_path(&key));
+        assert_eq!(resp[0][0], RESP_ADVERT_PATH);
+        assert_eq!(path_hops(resp[0][5]), Some(r.mesh[next].hops));
+        // never-heard nodes have no advert path
+        let quiet = strangers(&r).into_iter().find(|&i| r.mesh[i].heard == 0).unwrap();
+        let key = r.mesh[quiet].key;
+        assert_eq!(r.handle(&cmd_get_advert_path(&key)), vec![vec![RESP_ERR, 2]]);
     }
 }

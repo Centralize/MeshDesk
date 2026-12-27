@@ -1,7 +1,8 @@
 //! The window: connect screen, chats, nodes, radio settings and the log.
 
 use crate::ble::{self, BleDevice, BleNote};
-use crate::client::{Contact, LogDir, Phase, Session};
+use crate::book::{self as bk, Closest};
+use crate::client::{Contact, LogDir, Phase, Session, TidyCfg};
 use crate::link::{self, Target};
 use crate::protocol as p;
 use crate::store::{self, MsgStatus, Saved};
@@ -86,9 +87,15 @@ enum Action {
     SetName(String),
     SetLocation(f64, f64),
     SetRadio(f64, f64, u8, u8, i8),
+    SetHopIdSize(u8),
     ResetPath([u8; 32]),
     ShareContact([u8; 32]),
     RemoveContact([u8; 32]),
+    PutOnRadio([u8; 32]),
+    Forget([u8; 32]),
+    Favourite([u8; 32], bool),
+    Tidy,
+    SetAutoAdd(bool, u8, u8),
     SetChannel(u8, String, [u8; 16]),
     ClearHistory(String),
     SendRaw(Vec<u8>),
@@ -108,6 +115,8 @@ pub struct Options {
     /// start a Bluetooth scan right away (also during screenshot runs)
     pub scan: bool,
     pub page: Option<Page>,
+    /// on the Radio page, scroll down to the contact storage card
+    pub storage: bool,
     /// open the chat with this contact (by name) once connected
     pub chat: Option<String>,
     /// send this text in the open chat once connected (for checks)
@@ -147,6 +156,99 @@ pub struct MeshApp {
     ble_scanned: bool,
     ble_show_all: bool,
     ble_note: Option<(String, bool)>,
+    /// hop id size chosen on the Radio page but not applied yet
+    hop_pick: Option<u8>,
+    /// "what the radio saves by itself" being edited, not applied yet
+    storage_form: Option<StorageForm>,
+    /// Nodes page: 0 = all, 1 = on the radio, 2 = only on this PC
+    node_where: u8,
+    /// Nodes page order: 0 = last heard, 1 = closest, 2 = name
+    node_sort: u8,
+    confirm_forget: Option<[u8; 32]>,
+    /// app settings changed on screen; saved on the next frame
+    settings_dirty: bool,
+    /// bring the contact storage card into view for this many Radio frames
+    /// (a few, so it still lands right while the cards above fill in)
+    scroll_to_storage: u32,
+}
+
+/// The radio's own saving rules, as edited on the Radio page.
+#[derive(Clone, Copy, PartialEq)]
+struct StorageForm {
+    /// save every node it hears (the radio's default)
+    all: bool,
+    chat: bool,
+    repeater: bool,
+    room: bool,
+    sensor: bool,
+    /// when full, replace the oldest node that isn't starred
+    overwrite: bool,
+    /// only save nodes within this many hops (None = any distance)
+    max_hops: Option<u8>,
+}
+
+impl StorageForm {
+    fn from_radio(manual: u8, autoadd: Option<(u8, u8)>) -> Self {
+        let (cfg, hops) = autoadd.unwrap_or((0, 0));
+        StorageForm {
+            all: manual & 1 == 0,
+            chat: cfg & p::AUTO_ADD_CHAT != 0,
+            repeater: cfg & p::AUTO_ADD_REPEATER != 0,
+            room: cfg & p::AUTO_ADD_ROOM != 0,
+            sensor: cfg & p::AUTO_ADD_SENSOR != 0,
+            overwrite: cfg & p::AUTO_ADD_OVERWRITE_OLDEST != 0,
+            // radio value N means "fewer than N hops", i.e. up to N-1
+            max_hops: if hops == 0 { None } else { Some(hops - 1) },
+        }
+    }
+    fn config(&self) -> u8 {
+        let mut c = 0;
+        if self.chat {
+            c |= p::AUTO_ADD_CHAT;
+        }
+        if self.repeater {
+            c |= p::AUTO_ADD_REPEATER;
+        }
+        if self.room {
+            c |= p::AUTO_ADD_ROOM;
+        }
+        if self.sensor {
+            c |= p::AUTO_ADD_SENSOR;
+        }
+        if self.overwrite {
+            c |= p::AUTO_ADD_OVERWRITE_OLDEST;
+        }
+        c
+    }
+    fn radio_hops(&self) -> u8 {
+        self.max_hops.map(|h| h.saturating_add(1).min(64)).unwrap_or(0)
+    }
+    /// Recommended for a busy mesh: save people, rooms and sensors as they
+    /// are heard, but let the tidy-up choose the repeaters.
+    fn busy_mesh() -> Self {
+        StorageForm {
+            all: false,
+            chat: true,
+            repeater: false,
+            room: true,
+            sensor: true,
+            overwrite: false,
+            max_hops: None,
+        }
+    }
+}
+
+/// Hop id size choices: (mode sent to the radio, title, explanation).
+/// A flood path holds at most 64 bytes (and 63 hops), so bigger ids mean
+/// fewer hops.
+const HOP_ID_SIZES: [(u8, &str, &str); 3] = [
+    (0, "1 byte (8-bit)", "Up to 63 hops. Works with every MeshCore node. Best for small or mixed meshes."),
+    (1, "2 bytes (16-bit)", "Up to 32 hops. Fewer mix-ups between repeaters that share an ID in busy meshes."),
+    (2, "3 bytes (24-bit)", "Up to 21 hops. For very large meshes with many repeaters."),
+];
+
+fn tidy_cfg(st: &store::Settings) -> TidyCfg {
+    TidyCfg { keep: st.tidy_keep.clamp(1, 1000) as usize, by: Closest::from_u8(st.tidy_by) }
 }
 
 fn parse_mode(s: &str) -> Option<ConnMode> {
@@ -207,6 +309,13 @@ impl MeshApp {
             ble_scanned: false,
             ble_show_all: false,
             ble_note: None,
+            hop_pick: None,
+            storage_form: None,
+            node_where: 0,
+            node_sort: 0,
+            confirm_forget: None,
+            settings_dirty: false,
+            scroll_to_storage: if opts.storage { 90 } else { 0 },
         };
         if app.saved.settings.serial_port.is_empty() {
             if let Some((name, _)) = app.ports.first() {
@@ -276,12 +385,24 @@ impl MeshApp {
         if s.is_demo() || self.shot.is_some() || !self.history_loaded {
             return;
         }
-        if !(s.history_dirty && (force || self.last_save.elapsed() > Duration::from_secs(2))) {
+        // chats are saved within 2 s; the address book changes with every
+        // advert in a busy mesh, so it waits up to 30 s
+        let since = self.last_save.elapsed();
+        let chats = s.history_dirty && (force || since > Duration::from_secs(2));
+        let book = s.book_dirty && (force || since > Duration::from_secs(30));
+        if !chats && !book {
             return;
         }
         let Some(me) = &s.me else { return };
-        self.saved.history.insert(p::hex(&me.pub_key), s.convs.clone());
-        s.history_dirty = false;
+        let radio = p::hex(&me.pub_key);
+        if s.history_dirty {
+            self.saved.history.insert(radio.clone(), s.convs.clone());
+            s.history_dirty = false;
+        }
+        if s.book_dirty {
+            self.saved.book.insert(radio, s.book.clone());
+            s.book_dirty = false;
+        }
         self.last_save = Instant::now();
         if let Err(e) = store::save(&self.saved) {
             s.info(format!("Couldn't save chat history: {e}"));
@@ -342,6 +463,10 @@ impl MeshApp {
                     Action::SetName(n) => s.set_name(&n),
                     Action::SetLocation(a, b) => s.set_location(a, b),
                     Action::SetRadio(f, b, sf, cr, tx) => s.set_radio(f, b, sf, cr, tx),
+                    Action::SetHopIdSize(m) => {
+                        s.set_path_hash_mode(m);
+                        self.hop_pick = None;
+                    }
                     Action::ResetPath(k) => s.reset_path(k),
                     Action::ShareContact(k) => s.share_contact(k),
                     Action::RemoveContact(k) => {
@@ -349,6 +474,14 @@ impl MeshApp {
                         if self.selected.as_deref() == Some(&format!("c:{}", p::hex(&k))) {
                             self.selected = None;
                         }
+                    }
+                    Action::PutOnRadio(k) => s.put_on_radio(k),
+                    Action::Forget(k) => s.forget(k),
+                    Action::Favourite(k, on) => s.set_favourite(k, on),
+                    Action::Tidy => s.tidy(tidy_cfg(&self.saved.settings), false),
+                    Action::SetAutoAdd(manual, config, hops) => {
+                        s.set_auto_add(manual, config, hops);
+                        self.storage_form = None;
                     }
                     Action::SetChannel(i, n, sec) => s.set_channel(i, &n, sec),
                     Action::ClearHistory(k) => {
@@ -364,6 +497,14 @@ impl MeshApp {
 }
 
 impl eframe::App for MeshApp {
+    /// Save chats and the address book right away when the window closes.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_history(true);
+        if self.settings_dirty && self.shot.is_none() {
+            let _ = store::save(&self.saved);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // ---- Bluetooth scan / forget results
         let mut notes = Vec::new();
@@ -426,6 +567,17 @@ impl eframe::App for MeshApp {
             }
         }
         if let Some(s) = &mut self.session {
+            // this PC's address book for this radio
+            if s.phase == Phase::Ready && !self.history_loaded && !s.is_demo() {
+                if let Some(radio) = s.me.as_ref().map(|m| p::hex(&m.pub_key)) {
+                    if let Some(b) = self.saved.book.get(&radio) {
+                        s.merge_saved_book(b);
+                    }
+                }
+            }
+            if s.phase == Phase::Ready && self.saved.settings.tidy_auto {
+                s.auto_tidy(tidy_cfg(&self.saved.settings));
+            }
             if s.phase == Phase::Ready && !self.history_loaded {
                 if let Some(me) = &s.me {
                     if !s.is_demo() {
@@ -438,6 +590,9 @@ impl eframe::App for MeshApp {
                                     if matches!(m.status, MsgStatus::Queued | MsgStatus::Sending) {
                                         m.status = MsgStatus::Failed;
                                     }
+                                    // older versions saved the raw path byte (with
+                                    // hop-id size bits); keep only the hop count
+                                    m.hops = m.hops.map(|h| h & 63);
                                 }
                                 merged.sort_by_key(|m| m.local_ts);
                                 e.msgs = merged;
@@ -473,6 +628,12 @@ impl eframe::App for MeshApp {
             }
         }
         self.save_history(false);
+        if self.settings_dirty {
+            self.settings_dirty = false;
+            if self.shot.is_none() {
+                let _ = store::save(&self.saved);
+            }
+        }
 
         // ---- start-up options
         let mut acts = Vec::new();
@@ -876,6 +1037,40 @@ fn mode_tile(ui: &mut Ui, title: &str, sub: &str, selected: bool, w: f32) -> egu
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// One selectable hop-id-size row: a radio dot, title, short explanation.
+fn hop_choice(ui: &mut Ui, title: &str, about: &str, selected: bool, on_radio: bool) -> egui::Response {
+    let w = ui.available_width();
+    let galley = ui.painter().layout(
+        about.to_string(),
+        FontId::proportional(12.0),
+        if selected { TEXT } else { WEAK },
+        w - 44.0,
+    );
+    let h = 30.0 + galley.size().y + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let fill = if selected { ACCENT_DIM } else if resp.hovered() { CARD2 } else { PANEL };
+    let stroke = if selected { Stroke::new(1.5_f32, ACCENT) } else { Stroke::new(1.0_f32, BORDER) };
+    let painter = ui.painter();
+    painter.rect(rect, CornerRadius::same(8), fill, stroke, egui::StrokeKind::Inside);
+    let dot = egui::pos2(rect.left() + 18.0, rect.top() + 17.0);
+    painter.circle_stroke(dot, 7.0, Stroke::new(1.5_f32, if selected { ACCENT } else { WEAK }));
+    if selected {
+        painter.circle_filled(dot, 3.5, ACCENT);
+    }
+    painter.text(egui::pos2(rect.left() + 34.0, rect.top() + 8.0), Align2::LEFT_TOP, title, FontId::proportional(14.0), TEXT);
+    if on_radio {
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.top() + 9.0),
+            Align2::RIGHT_TOP,
+            "current",
+            FontId::proportional(11.5),
+            ACCENT,
+        );
+    }
+    painter.galley(egui::pos2(rect.left() + 34.0, rect.top() + 28.0), galley, TEXT);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 impl MeshApp {
     /// Bluetooth part of the connect card: nearby radios, PIN, forget pairing.
     fn ble_section(&mut self, ui: &mut Ui, connecting: bool, acts: &mut Vec<Action>) {
@@ -1207,8 +1402,9 @@ impl MeshApp {
             .and_then(p::parse_hex)
             .and_then(|k| {
                 let k: [u8; 32] = k.try_into().ok()?;
-                s.contact(&k).cloned()
+                s.contact(&k).cloned().or_else(|| s.book_contact(&k))
             });
+        let contact_on_radio = contact.as_ref().map(|c| s.on_radio(&c.key)).unwrap_or(false);
         let channel = sel
             .as_deref()
             .and_then(|k| k.strip_prefix("ch:"))
@@ -1223,7 +1419,7 @@ impl MeshApp {
                 .show(ctx, |ui| {
                     ScrollArea::vertical().show(ui, |ui| {
                         if let Some(c) = &contact {
-                            contact_info(ui, c, acts, &mut self.confirm_remove);
+                            contact_info(ui, c, contact_on_radio, acts, &mut self.confirm_remove);
                         } else if let Some(ch) = &channel {
                             ui.vertical_centered(|ui| {
                                 avatar(ui, 64.0, "#", color_for(&[ch.idx, 7]));
@@ -1279,9 +1475,10 @@ impl MeshApp {
             };
             let conv = s.convs.get(&key);
             let (title, subtitle, color, badge) = if let Some(c) = &contact {
+                let route = if contact_on_radio { c.path_text() } else { "kept on this PC".into() };
                 (
                     c.name.clone(),
-                    format!("{} · {} · heard {}", p::kind_name(c.kind), c.path_text(), ago(c.last_heard())),
+                    format!("{} · {} · heard {}", p::kind_name(c.kind), route, ago(c.last_heard())),
                     color_for(&c.key),
                     initials(&c.name),
                 )
@@ -1520,7 +1717,7 @@ fn message_bubble(
     ui.add_space(2.0);
 }
 
-fn contact_info(ui: &mut Ui, c: &Contact, acts: &mut Vec<Action>, confirm: &mut Option<[u8; 32]>) {
+fn contact_info(ui: &mut Ui, c: &Contact, on_radio: bool, acts: &mut Vec<Action>, confirm: &mut Option<[u8; 32]>) {
     ui.vertical_centered(|ui| {
         avatar(ui, 64.0, &initials(&c.name), color_for(&c.key));
         ui.add_space(6.0);
@@ -1528,6 +1725,29 @@ fn contact_info(ui: &mut Ui, c: &Contact, acts: &mut Vec<Action>, confirm: &mut 
         pill(ui, p::kind_name(c.kind), TEXT, CARD2);
     });
     ui.add_space(12.0);
+    kv(ui, "Stored", if on_radio { if c.favourite() { "on the radio (starred)" } else { "on the radio" } } else { "only on this PC" });
+    if !on_radio {
+        ui.add(
+            egui::Label::new(
+                RichText::new("It goes back on the radio when you send a message. Until then, the radio can't read private messages from it.")
+                    .size(12.0)
+                    .color(WEAK),
+            )
+            .wrap(),
+        );
+        ui.add_space(6.0);
+        if accent_button(ui, "Put on the radio", true).clicked() {
+            acts.push(Action::PutOnRadio(c.key));
+        }
+        ui.add_space(8.0);
+        kv(ui, "Last heard", ago(c.last_heard()));
+        caps(ui, "Public key");
+        ui.add(egui::Label::new(RichText::new(p::hex(&c.key)).monospace().size(11.5).color(TEXT)).wrap());
+        if plain_button(ui, "Clear chat history").clicked() {
+            acts.push(Action::ClearHistory(c.conv_key()));
+        }
+        return;
+    }
     kv(ui, "Route", c.path_text());
     kv(ui, "Last heard", ago(c.last_heard()));
     if c.lat != 0.0 || c.lon != 0.0 {
@@ -1553,13 +1773,17 @@ fn contact_info(ui: &mut Ui, c: &Contact, acts: &mut Vec<Action>, confirm: &mut 
     if plain_button(ui, "Share with nodes in range").clicked() {
         acts.push(Action::ShareContact(c.key));
     }
+    let star = if c.favourite() { "Remove star" } else { "Star (always keep on radio)" };
+    if plain_button(ui, star).clicked() {
+        acts.push(Action::Favourite(c.key, !c.favourite()));
+    }
     if plain_button(ui, "Clear chat history").clicked() {
         acts.push(Action::ClearHistory(c.conv_key()));
     }
     if *confirm == Some(c.key) {
-        ui.label(RichText::new("Remove this contact from the radio?").color(WARN));
+        ui.label(RichText::new("Take this contact off the radio? It stays on this PC.").color(WARN));
         ui.horizontal(|ui| {
-            if danger_button(ui, "Yes, remove").clicked() {
+            if danger_button(ui, "Yes, take off").clicked() {
                 acts.push(Action::RemoveContact(c.key));
                 *confirm = None;
             }
@@ -1567,19 +1791,84 @@ fn contact_info(ui: &mut Ui, c: &Contact, acts: &mut Vec<Action>, confirm: &mut 
                 *confirm = None;
             }
         });
-    } else if danger_button(ui, "Remove contact").clicked() {
+    } else if danger_button(ui, "Take off the radio").clicked() {
         *confirm = Some(c.key);
     }
 }
 
 // ============================================================ nodes page
+/// One line of the Nodes table: a node on the radio or only on this PC.
+struct NodeRow {
+    key: [u8; 32],
+    name: String,
+    kind: u8,
+    on_radio: bool,
+    favourite: bool,
+    route: String,
+    heard: u32,
+    lat: f64,
+    lon: f64,
+}
+
 impl MeshApp {
     fn nodes_page(&mut self, ctx: &egui::Context, acts: &mut Vec<Action>) {
         let Some(s) = self.session.as_ref() else { return };
+        let now = p::now_unix();
+        let me = s.me.as_ref().filter(|m| m.lat != 0.0 || m.lon != 0.0).map(|m| (m.lat, m.lon));
+        // everything we know: the radio's list plus nodes kept only on this PC
+        let mut all: Vec<NodeRow> = s
+            .contacts
+            .iter()
+            .map(|c| {
+                let heard = s.book.get(&p::hex(&c.key)).map(|e| e.heard).unwrap_or(0);
+                NodeRow {
+                    key: c.key,
+                    name: c.name.clone(),
+                    kind: c.kind,
+                    on_radio: true,
+                    favourite: c.favourite(),
+                    route: c.path_text(),
+                    heard: c.last_heard().max(heard),
+                    lat: c.lat,
+                    lon: c.lon,
+                }
+            })
+            .collect();
+        let on: std::collections::HashSet<[u8; 32]> = s.contacts.iter().map(|c| c.key).collect();
+        for (k, e) in &s.book {
+            let Some(key) = bk::key_from_hex(k) else { continue };
+            if on.contains(&key) {
+                continue;
+            }
+            all.push(NodeRow {
+                key,
+                name: if e.name.is_empty() { format!("Node {}", &k[..8.min(k.len())]) } else { e.name.clone() },
+                kind: e.kind,
+                on_radio: false,
+                favourite: e.favourite(),
+                route: match e.advert_hops {
+                    Some(0) => "Heard direct".into(),
+                    Some(1) => "Heard 1 hop away".into(),
+                    Some(n) => format!("Heard {n} hops away"),
+                    None => "-".into(),
+                },
+                heard: e.seen(now),
+                lat: e.lat,
+                lon: e.lon,
+            });
+        }
+        let dist = |r: &NodeRow| -> Option<f64> {
+            match me {
+                Some(m) if r.lat != 0.0 || r.lon != 0.0 => Some(bk::distance_km(m, (r.lat, r.lon))),
+                _ => None,
+            }
+        };
+        let cap = s.capacity();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Nodes").size(22.0).strong());
-                ui.label(RichText::new(format!("{} known to the radio", s.contacts.len())).color(WEAK));
+                let used = if cap > 0 { format!("{} of {} on the radio", on.len(), cap) } else { format!("{} on the radio", on.len()) };
+                ui.label(RichText::new(format!("{used} · {} more kept on this PC", all.len() - on.len())).color(WEAK));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if accent_button(ui, "Advert to whole mesh", true).on_hover_text("Flood an advert so every node can find you").clicked() {
                         acts.push(Action::Advert(true));
@@ -1590,19 +1879,46 @@ impl MeshApp {
                     if plain_button(ui, "Refresh").clicked() {
                         acts.push(Action::RefreshContacts);
                     }
+                    if plain_button(ui, "Storage settings").on_hover_text("What the radio keeps, and the repeater tidy-up").clicked() {
+                        self.page = Page::Radio;
+                        self.scroll_to_storage = 8;
+                    }
                 });
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut self.search).hint_text("Search by name").desired_width(260.0).margin(Margin::symmetric(10, 6)));
+                ui.add(TextEdit::singleline(&mut self.search).hint_text("Search by name").desired_width(220.0).margin(Margin::symmetric(10, 6)));
+                ui.add_space(6.0);
+                let in_where = |r: &NodeRow, w: u8| w == 0 || (w == 1) == r.on_radio;
+                for (w, label) in [(0u8, "Everywhere"), (1, "On the radio"), (2, "Only on this PC")] {
+                    let n = all.iter().filter(|r| in_where(r, w)).count();
+                    if ui.selectable_label(self.node_where == w, format!("{label} ({n})")).clicked() {
+                        self.node_where = w;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("node_sort")
+                        .selected_text(["Last heard", "Closest", "Name"][self.node_sort.min(2) as usize])
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.node_sort, 0, "Last heard");
+                            ui.selectable_value(&mut self.node_sort, 1, "Closest");
+                            ui.selectable_value(&mut self.node_sort, 2, "Name");
+                        });
+                    ui.label(RichText::new("Sort by").color(WEAK));
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let in_where = |r: &NodeRow, w: u8| w == 0 || (w == 1) == r.on_radio;
+                ui.label(RichText::new("Show").color(WEAK));
                 for (k, label) in [
                     (0u8, "All"),
-                    (p::ADV_TYPE_CHAT, "Companions"),
+                    (p::ADV_TYPE_CHAT, "People"),
                     (p::ADV_TYPE_REPEATER, "Repeaters"),
                     (p::ADV_TYPE_ROOM, "Rooms"),
                     (p::ADV_TYPE_SENSOR, "Sensors"),
                 ] {
-                    let n = s.contacts.iter().filter(|c| k == 0 || c.kind == k).count();
+                    let n = all.iter().filter(|r| in_where(r, self.node_where) && (k == 0 || r.kind == k)).count();
                     if ui.selectable_label(self.node_filter == k, format!("{label} ({n})")).clicked() {
                         self.node_filter = k;
                     }
@@ -1610,17 +1926,28 @@ impl MeshApp {
             });
             ui.add_space(10.0);
             let q = self.search.to_lowercase();
-            let mut list: Vec<&Contact> = s
-                .contacts
+            let w = self.node_where;
+            let mut list: Vec<&NodeRow> = all
                 .iter()
-                .filter(|c| self.node_filter == 0 || c.kind == self.node_filter)
-                .filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q))
+                .filter(|r| w == 0 || (w == 1) == r.on_radio)
+                .filter(|r| self.node_filter == 0 || r.kind == self.node_filter)
+                .filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q))
                 .collect();
-            list.sort_by(|a, b| b.last_heard().cmp(&a.last_heard()));
+            match self.node_sort {
+                1 => list.sort_by(|a, b| {
+                    let (da, db) = (dist(a), dist(b));
+                    da.is_none()
+                        .cmp(&db.is_none())
+                        .then(da.unwrap_or(0.0).partial_cmp(&db.unwrap_or(0.0)).unwrap_or(std::cmp::Ordering::Equal))
+                        .then(b.heard.cmp(&a.heard))
+                }),
+                2 => list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                _ => list.sort_by(|a, b| b.heard.cmp(&a.heard)),
+            }
             card().inner_margin(Margin::same(6)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                // fixed columns: avatar, name, type, route, last heard, location, actions
-                let widths = [48.0_f32, 210.0, 130.0, 150.0, 110.0, 170.0];
+                // fixed columns: avatar, name, type, route, last heard, distance, stored, actions
+                let widths = [40.0_f32, 200.0, 104.0, 128.0, 96.0, 80.0, 104.0];
                 let row = |ui: &mut Ui, h: f32, stripe: bool| -> Vec<egui::Rect> {
                     let w = ui.available_width();
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
@@ -1638,16 +1965,28 @@ impl MeshApp {
                 };
                 let cell = |ui: &mut Ui, r: egui::Rect| ui.new_child(egui::UiBuilder::new().max_rect(r).layout(Layout::left_to_right(Align::Center)));
                 let head = row(ui, 30.0, false);
-                for (i, h) in ["", "Name", "Type", "Route", "Last heard", "Location", ""].iter().enumerate() {
+                for (i, h) in ["", "Name", "Type", "Route", "Last heard", "Distance", "Stored", ""].iter().enumerate() {
                     cell(ui, head[i]).label(RichText::new(*h).size(12.0).color(WEAK).strong());
                 }
-                ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
-                    for (n, c) in list.iter().enumerate() {
-                        let cols = row(ui, 52.0, n % 2 == 0);
+                if list.is_empty() {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("No nodes match. Send an advert and wait for others to answer.").color(WEAK));
+                    });
+                    ui.add_space(20.0);
+                }
+                let small = |u: &mut Ui, t: &str| u.add(egui::Button::new(RichText::new(t).size(12.0)).small());
+                // only the visible rows are drawn, so thousands of nodes stay smooth
+                let row_h = 52.0;
+                ScrollArea::vertical().auto_shrink([false, true]).show_rows(ui, row_h, list.len(), |ui, range| {
+                    for n in range {
+                        let c = list[n];
+                        let cols = row(ui, row_h, n % 2 == 0);
                         avatar(&mut cell(ui, cols[0]), 30.0, &initials(&c.name), color_for(&c.key));
                         {
                             let mut u = ui.new_child(egui::UiBuilder::new().max_rect(cols[1].shrink2(Vec2::new(0.0, 8.0))).layout(Layout::top_down(Align::Min)));
-                            u.add(egui::Label::new(RichText::new(&c.name).strong()).truncate());
+                            let name = if c.favourite { format!("★ {}", c.name) } else { c.name.clone() };
+                            u.add(egui::Label::new(RichText::new(name).strong()).truncate());
                             u.label(RichText::new(p::hex(&c.key[..6])).monospace().size(11.0).color(WEAK));
                         }
                         let kc = match c.kind {
@@ -1657,34 +1996,65 @@ impl MeshApp {
                             _ => ACCENT,
                         };
                         pill(&mut cell(ui, cols[2]), p::kind_name(c.kind), kc, CARD2);
-                        cell(ui, cols[3]).label(c.path_text());
-                        cell(ui, cols[4]).label(ago(c.last_heard()));
-                        let loc = if c.lat != 0.0 || c.lon != 0.0 { format!("{:.4}, {:.4}", c.lat, c.lon) } else { "-".into() };
-                        cell(ui, cols[5]).label(RichText::new(loc).color(WEAK));
-                        let mut u = cell(ui, cols[6]);
-                        if (c.kind == p::ADV_TYPE_CHAT || c.kind == p::ADV_TYPE_ROOM)
-                            && u.add(egui::Button::new(RichText::new("Message").size(12.0)).small()).clicked()
-                        {
-                            acts.push(Action::OpenChat(c.conv_key()));
+                        cell(ui, cols[3]).add(egui::Label::new(RichText::new(&c.route).color(if c.on_radio { TEXT } else { WEAK })).truncate());
+                        cell(ui, cols[4]).label(ago(c.heard));
+                        let d = match dist(c) {
+                            Some(km) if km < 10.0 => format!("{km:.1} km"),
+                            Some(km) => format!("{km:.0} km"),
+                            None => "-".into(),
+                        };
+                        let resp = cell(ui, cols[5]).label(RichText::new(d).color(WEAK));
+                        if c.lat != 0.0 || c.lon != 0.0 {
+                            resp.on_hover_text(format!("{:.4}, {:.4}", c.lat, c.lon));
                         }
-                        if u.add(egui::Button::new(RichText::new("Reset route").size(12.0)).small()).clicked() {
-                            acts.push(Action::ResetPath(c.key));
+                        if c.on_radio {
+                            pill(&mut cell(ui, cols[6]), "On radio", ACCENT, ACCENT_DIM);
+                        } else {
+                            pill(&mut cell(ui, cols[6]), "On this PC", WEAK, CARD2);
                         }
-                        if self.confirm_remove == Some(c.key) {
-                            if u.add(egui::Button::new(RichText::new("Confirm remove").size(12.0).color(BAD)).small()).clicked() {
-                                acts.push(Action::RemoveContact(c.key));
-                                self.confirm_remove = None;
+                        let mut u = cell(ui, cols[7]);
+                        let conv = format!("c:{}", p::hex(&c.key));
+                        if (c.kind == p::ADV_TYPE_CHAT || c.kind == p::ADV_TYPE_ROOM) && small(&mut u, "Message").clicked() {
+                            acts.push(Action::OpenChat(conv));
+                        }
+                        if c.on_radio {
+                            let star = u
+                                .add(
+                                    egui::Button::new(RichText::new("★").size(13.0).color(if c.favourite { WARN } else { WEAK }))
+                                        .small(),
+                                )
+                                .on_hover_text(if c.favourite {
+                                    "Starred: always kept on the radio. Click to remove the star."
+                                } else {
+                                    "Star: always keep on the radio"
+                                });
+                            if star.clicked() {
+                                acts.push(Action::Favourite(c.key, !c.favourite));
                             }
-                        } else if u.add(egui::Button::new(RichText::new("Remove").size(12.0)).small()).clicked() {
-                            self.confirm_remove = Some(c.key);
+                            if small(&mut u, "Reset route").on_hover_text("Forget the saved path; the next message floods").clicked() {
+                                acts.push(Action::ResetPath(c.key));
+                            }
+                            if self.confirm_remove == Some(c.key) {
+                                if u.add(egui::Button::new(RichText::new("Confirm").size(12.0).color(BAD)).small()).clicked() {
+                                    acts.push(Action::RemoveContact(c.key));
+                                    self.confirm_remove = None;
+                                }
+                            } else if small(&mut u, "Take off radio").on_hover_text("Frees a slot; it stays on this PC").clicked() {
+                                self.confirm_remove = Some(c.key);
+                            }
+                        } else {
+                            if small(&mut u, "Put on radio").clicked() {
+                                acts.push(Action::PutOnRadio(c.key));
+                            }
+                            if self.confirm_forget == Some(c.key) {
+                                if u.add(egui::Button::new(RichText::new("Confirm forget").size(12.0).color(BAD)).small()).clicked() {
+                                    acts.push(Action::Forget(c.key));
+                                    self.confirm_forget = None;
+                                }
+                            } else if small(&mut u, "Forget").on_hover_text("Remove it from this PC too").clicked() {
+                                self.confirm_forget = Some(c.key);
+                            }
                         }
-                    }
-                    if list.is_empty() {
-                        ui.add_space(20.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(RichText::new("No nodes match. Send an advert and wait for others to answer.").color(WEAK));
-                        });
-                        ui.add_space(20.0);
                     }
                 });
             });
@@ -1823,6 +2193,19 @@ impl MeshApp {
                                 }
                             });
                         });
+                        ui.add_space(14.0);
+                        // ---- contact storage
+                        let storage = card().show(ui, |ui| {
+                            ui.set_width(colw - 34.0);
+                            if storage_card(ui, s, &me, &mut self.saved.settings, &mut self.storage_form, acts) {
+                                self.settings_dirty = true;
+                            }
+                        });
+                        if self.scroll_to_storage > 0 {
+                            self.scroll_to_storage -= 1;
+                            storage.response.scroll_to_me(Some(Align::TOP));
+                            ui.ctx().request_repaint();
+                        }
                     });
                     ui.add_space(16.0);
                     ui.allocate_ui_with_layout(Vec2::new(colw, 0.0), Layout::top_down(Align::Min), |ui| {
@@ -1929,6 +2312,73 @@ impl MeshApp {
                             );
                         });
                         ui.add_space(14.0);
+                        // ---- hop id size (path hash mode)
+                        card().show(ui, |ui| {
+                            ui.set_width(colw - 34.0);
+                            section_title(ui, "Hop ID size");
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "How many bytes name each repeater in the route of messages this radio floods. \
+                                         Bigger IDs avoid mix-ups in big meshes but leave room for fewer hops.",
+                                    )
+                                    .size(12.5)
+                                    .color(WEAK),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            let current = s.device.as_ref().and_then(|d| if d.firmware_ver >= 10 { d.path_hash_mode } else { None });
+                            match current {
+                                None => {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "This radio's firmware doesn't offer this setting (it needs MeshCore companion firmware v1.11 or newer). It uses 1-byte IDs.",
+                                            )
+                                            .color(WEAK),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                Some(cur) => {
+                                    let pick = self.hop_pick.unwrap_or(cur);
+                                    for (mode, title, about) in HOP_ID_SIZES {
+                                        if hop_choice(ui, title, about, pick == mode, cur == mode).clicked() {
+                                            self.hop_pick = if mode == cur { None } else { Some(mode) };
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                    ui.add_space(4.0);
+                                    if pick != 0 {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Repeaters with older firmware may drop messages that use 2- or 3-byte IDs. If you're unsure what your mesh uses, keep 1 byte.",
+                                                )
+                                                .size(12.0)
+                                                .color(WARN),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        let changed = pick != cur;
+                                        if accent_button(ui, "Apply to radio", changed).clicked() {
+                                            acts.push(Action::SetHopIdSize(pick));
+                                        }
+                                        if changed && plain_button(ui, "Undo").clicked() {
+                                            self.hop_pick = None;
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    let now = HOP_ID_SIZES.iter().find(|h| h.0 == cur).map(|h| h.1).unwrap_or("?");
+                                    ui.label(RichText::new(format!("Now on the radio: {now}")).size(12.0).color(WEAK));
+                                }
+                            }
+                        });
+                        ui.add_space(14.0);
                         card().show(ui, |ui| {
                             ui.set_width(colw - 34.0);
                             section_title(ui, "Activity");
@@ -1943,6 +2393,171 @@ impl MeshApp {
             });
         });
     }
+}
+
+/// A thin bar showing how full something is.
+fn usage_bar(ui: &mut Ui, used: usize, cap: usize) {
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
+    ui.painter().rect_filled(r, CornerRadius::same(4), CARD2);
+    if cap > 0 {
+        let frac = (used as f32 / cap as f32).clamp(0.0, 1.0);
+        let col = if frac >= 0.95 { BAD } else if frac >= 0.85 { WARN } else { ACCENT };
+        let fill = egui::Rect::from_min_size(r.min, Vec2::new(r.width() * frac, r.height()));
+        ui.painter().rect_filled(fill, CornerRadius::same(4), col);
+    }
+}
+
+/// Radio page: how full the radio's contact list is, what the radio saves
+/// by itself, and the "keep the closest repeaters" tidy-up. Returns true
+/// when an app setting changed (so it gets saved).
+fn storage_card(
+    ui: &mut Ui,
+    s: &Session,
+    me: &p::SelfInfo,
+    st: &mut store::Settings,
+    form: &mut Option<StorageForm>,
+    acts: &mut Vec<Action>,
+) -> bool {
+    let before = (st.tidy_auto, st.tidy_keep, st.tidy_by);
+    section_title(ui, "Contact storage");
+    let cap = s.capacity();
+    let on: std::collections::HashSet<String> = s.contacts.iter().map(|c| p::hex(&c.key)).collect();
+    let pc_only = s.book.keys().filter(|k| !on.contains(*k)).count();
+    let reps = s.contacts.iter().filter(|c| c.kind == p::ADV_TYPE_REPEATER).count();
+    let people = s.contacts.iter().filter(|c| c.kind == p::ADV_TYPE_CHAT).count();
+    let other = s.contacts.len() - reps - people;
+    let used = if cap > 0 { format!("{} of {} on the radio", s.contacts.len(), cap) } else { format!("{} on the radio", s.contacts.len()) };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(used).strong());
+        ui.label(RichText::new(format!("· {pc_only} more kept on this PC")).color(WEAK));
+    });
+    usage_bar(ui, s.contacts.len(), cap);
+    ui.label(RichText::new(format!("{reps} repeaters · {people} people · {other} other")).size(12.0).color(WEAK));
+
+    // ---- what the radio saves by itself
+    ui.add_space(10.0);
+    caps(ui, "What the radio saves by itself");
+    let supported = s.autoadd_supported != Some(false);
+    let current = StorageForm::from_radio(me.manual_add, s.autoadd);
+    let mut f = form.unwrap_or(current);
+    ui.checkbox(&mut f.all, "Every node it hears (the radio's normal setting)");
+    if !f.all {
+        if supported {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Only new:").color(WEAK));
+                ui.checkbox(&mut f.chat, "People");
+                ui.checkbox(&mut f.repeater, "Repeaters");
+                ui.checkbox(&mut f.room, "Room servers");
+                ui.checkbox(&mut f.sensor, "Sensors");
+            });
+        } else {
+            ui.label(RichText::new("With this firmware the radio then saves no new nodes by itself.").size(12.0).color(WEAK));
+        }
+    }
+    if supported {
+        ui.horizontal(|ui| {
+            let mut limited = f.max_hops.is_some();
+            if ui.checkbox(&mut limited, "Only nodes within").changed() {
+                f.max_hops = if limited { Some(f.max_hops.unwrap_or(3)) } else { None };
+            }
+            let mut h = f.max_hops.unwrap_or(3);
+            if ui.add_enabled(limited, egui::DragValue::new(&mut h).range(0..=63)).changed() {
+                f.max_hops = Some(h);
+            }
+            ui.label("hops");
+        });
+        ui.checkbox(&mut f.overwrite, "When full, replace the oldest node that isn't starred");
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new("Nodes the radio doesn't save are kept on this PC; you can put them on the radio any time.")
+                .size(12.0)
+                .color(WEAK),
+        )
+        .wrap(),
+    );
+    if !f.all && !f.chat {
+        ui.add(
+            egui::Label::new(
+                RichText::new("People who aren't on the radio can't send you private messages until you put them on it.")
+                    .size(12.0)
+                    .color(WARN),
+            )
+            .wrap(),
+        );
+    }
+    *form = if f != current { Some(f) } else { None };
+    ui.horizontal(|ui| {
+        if accent_button(ui, "Apply to radio", form.is_some()).clicked() {
+            acts.push(Action::SetAutoAdd(!f.all, f.config(), f.radio_hops()));
+        }
+        if form.is_some() && plain_button(ui, "Undo").clicked() {
+            *form = None;
+        }
+    });
+
+    // ---- keep the closest repeaters
+    ui.add_space(12.0);
+    caps(ui, "Keep the closest repeaters");
+    ui.horizontal(|ui| {
+        ui.label("Keep");
+        ui.add(egui::DragValue::new(&mut st.tidy_keep).range(1..=1000));
+        ui.label("repeaters on the radio, closest by");
+        let mut by = Closest::from_u8(st.tidy_by);
+        egui::ComboBox::from_id_salt("tidy_by").selected_text(by.label()).show_ui(ui, |ui| {
+            for c in [Closest::Distance, Closest::Hops, Closest::Recent] {
+                ui.selectable_value(&mut by, c, c.label());
+            }
+        });
+        st.tidy_by = by.as_u8();
+    });
+    ui.checkbox(&mut st.tidy_auto, "Do this automatically (checks at most once a minute)");
+    let plan = s.tidy_plan(tidy_cfg(st));
+    let preview = if plan.is_empty() {
+        format!("Nothing to change now: {} of {} known repeaters are on the radio.", plan.kept, plan.known)
+    } else {
+        format!(
+            "Tidying now takes {} off the radio and puts {} on ({} known repeaters).",
+            plan.remove.len(),
+            plan.add.len(),
+            plan.known
+        )
+    };
+    ui.label(RichText::new(preview).size(12.5));
+    if let Some(n) = &plan.note {
+        ui.add(egui::Label::new(RichText::new(n).size(12.0).color(WARN)).wrap());
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Repeaters pass your messages on whether or not they're on the radio, so this doesn't shorten your reach. Starred repeaters always stay.",
+            )
+            .size(12.0)
+            .color(WEAK),
+        )
+        .wrap(),
+    );
+    ui.horizontal(|ui| {
+        if accent_button(ui, "Tidy up now", !plan.is_empty()).clicked() {
+            acts.push(Action::Tidy);
+        }
+        if plain_button(ui, "Set up for a busy mesh")
+            .on_hover_text(
+                "The radio saves new people, rooms and sensors by itself but not repeaters, and the app keeps the closest repeaters on it automatically",
+            )
+            .clicked()
+        {
+            let b = StorageForm::busy_mesh();
+            acts.push(Action::SetAutoAdd(true, b.config(), b.radio_hops()));
+            st.tidy_auto = true;
+            acts.push(Action::Tidy);
+        }
+    });
+    if let Some(r) = &s.tidy_result {
+        ui.label(RichText::new(format!("Last tidy-up: {r}")).size(11.5).color(WEAK));
+    }
+    before != (st.tidy_auto, st.tidy_keep, st.tidy_by)
 }
 
 fn airtime_hint(bw_khz: f64, sf: u8) -> String {

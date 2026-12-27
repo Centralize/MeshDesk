@@ -1,15 +1,27 @@
 //! The session with one radio: handshake, command queue, contacts, channels,
 //! conversations and delivery tracking.
 
+use crate::book::{self, BookEntry, Closest, TidyPlan};
 use crate::link::{Link, LinkEvent, Target};
 use crate::protocol::{self as p, Frame};
 use crate::store::{ChatMsg, Conversation, MsgStatus};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const APP_NAME: &str = "MeshDesk";
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_ATTEMPTS: u8 = 3;
+/// automatic tidy-ups run at most this often
+const AUTO_TIDY_EVERY: Duration = Duration::from_secs(60);
+/// ask a node's advert route again only after this long
+const ADVERT_PATH_EVERY: Duration = Duration::from_secs(600);
+
+/// How the repeater tidy-up should choose.
+#[derive(Clone, Copy, Debug)]
+pub struct TidyCfg {
+    pub keep: usize,
+    pub by: Closest,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -22,7 +34,11 @@ pub enum Phase {
 pub struct Contact {
     pub key: [u8; 32],
     pub kind: u8,
+    pub flags: u8,
     pub out_path_len: i8,
+    /// stored route as the radio keeps it (to put it back unchanged)
+    pub path_raw: u8,
+    pub path: Vec<u8>,
     pub name: String,
     pub last_advert: u32,
     pub lat: f64,
@@ -46,6 +62,24 @@ impl Contact {
     }
     pub fn last_heard(&self) -> u32 {
         self.last_advert.max(self.heard_local)
+    }
+    pub fn favourite(&self) -> bool {
+        self.flags & p::CONTACT_FLAG_FAVOURITE != 0
+    }
+    pub fn to_rec(&self) -> p::ContactRec {
+        p::ContactRec {
+            pub_key: self.key,
+            kind: self.kind,
+            flags: self.flags,
+            out_path_len: self.out_path_len,
+            path_raw: self.path_raw,
+            path: self.path.clone(),
+            name: self.name.clone(),
+            last_advert: self.last_advert,
+            lat: self.lat,
+            lon: self.lon,
+            lastmod: self.lastmod,
+        }
     }
 }
 
@@ -84,6 +118,12 @@ enum Tag {
     Msg { conv: String, id: u64 },
     Contacts(u32),
     Note(&'static str),
+    /// putting this node on the radio
+    Added([u8; 32]),
+    /// asking the route of this node's last advert
+    AdvertPath([u8; 32]),
+    /// housekeeping: errors go to the log, not a pop-up
+    Quiet,
 }
 
 struct Pending {
@@ -133,6 +173,18 @@ pub struct Session {
     pub history_dirty: bool,
     pub opened_at: Instant,
     next_id: u64,
+    /// every node we know of (hex key), on the radio or not
+    pub book: HashMap<String, BookEntry>,
+    pub book_dirty: bool,
+    /// radio's auto-add config and hop limit, when its firmware has them
+    pub autoadd: Option<(u8, u8)>,
+    pub autoadd_supported: Option<bool>,
+    advert_asked: HashMap<[u8; 32], Instant>,
+    tidy_due: bool,
+    last_tidy: Option<Instant>,
+    pub tidy_result: Option<String>,
+    full_toast_at: Option<Instant>,
+    new_toast_at: Option<Instant>,
 }
 
 /// A message's slot in a conversation, by id.
@@ -178,6 +230,16 @@ impl Session {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(1),
+            book: HashMap::new(),
+            book_dirty: false,
+            autoadd: None,
+            autoadd_supported: None,
+            advert_asked: HashMap::new(),
+            tidy_due: false,
+            last_tidy: None,
+            tidy_result: None,
+            full_toast_at: None,
+            new_toast_at: None,
         };
         s.info(format!("Opening {}", s.target.describe()));
         s
@@ -210,6 +272,17 @@ impl Session {
             self.push_log(LogDir::Error, "error".into(), t.clone());
         }
         self.toasts.push((t, good, Instant::now()));
+    }
+
+    /// "Radio is full" warnings: a pop-up at most every 5 minutes, else the log.
+    fn toast_full(&mut self, text: &str) {
+        let recent = self.full_toast_at.map(|t| t.elapsed() < Duration::from_secs(300)).unwrap_or(false);
+        if recent {
+            self.push_log(LogDir::Error, "full".into(), text.to_string());
+        } else {
+            self.full_toast_at = Some(Instant::now());
+            self.toast(text.to_string(), false);
+        }
     }
 
     // ------------------------------------------------------------- commands
@@ -305,6 +378,13 @@ impl Session {
         self.enqueue(p::cmd_app_start(APP_NAME), Tag::None);
     }
 
+    /// How many bytes name each hop in messages this radio floods
+    /// (0 = 1 byte, 1 = 2 bytes, 2 = 3 bytes). Re-reads device info after.
+    pub fn set_path_hash_mode(&mut self, mode: u8) {
+        self.enqueue(p::cmd_set_path_hash_mode(mode), Tag::Note("Hop ID size saved"));
+        self.enqueue(p::cmd_device_query(), Tag::None);
+    }
+
     pub fn set_channel(&mut self, idx: u8, name: &str, secret: [u8; 16]) {
         self.enqueue(p::cmd_set_channel(idx, name, &secret), Tag::Note("Channel saved"));
         self.enqueue(p::cmd_get_channel(idx), Tag::None);
@@ -319,9 +399,208 @@ impl Session {
         self.enqueue(p::cmd_with_key(p::CMD_SHARE_CONTACT, &key), Tag::Note("Contact shared with nodes in range"));
     }
 
+    /// Take a node off the radio. It stays in this PC's address book and
+    /// can be put back any time.
     pub fn remove_contact(&mut self, key: [u8; 32]) {
-        self.enqueue(p::cmd_with_key(p::CMD_REMOVE_CONTACT, &key), Tag::Note("Contact removed"));
+        self.book_from_radio(&key);
+        self.enqueue(p::cmd_with_key(p::CMD_REMOVE_CONTACT, &key), Tag::Note("Taken off the radio (kept on this PC)"));
         self.contacts.retain(|c| c.key != key);
+    }
+
+    // ------------------------------------------------------- address book
+
+    /// Fold saved address-book entries into this session's.
+    pub fn merge_saved_book(&mut self, saved: &HashMap<String, BookEntry>) {
+        for (k, e) in saved {
+            match self.book.get_mut(k) {
+                Some(mine) => mine.merge(e),
+                None => {
+                    self.book.insert(k.clone(), e.clone());
+                }
+            }
+        }
+    }
+
+    /// Record (or refresh) a node in the address book; true if it was new.
+    fn book_upsert(&mut self, rec: &p::ContactRec, heard: u32) -> bool {
+        let k = p::hex(&rec.pub_key);
+        self.book_dirty = true;
+        match self.book.get_mut(&k) {
+            Some(e) => {
+                e.update(rec);
+                e.heard = e.heard.max(heard);
+                false
+            }
+            None => {
+                let mut e = BookEntry::from_rec(rec);
+                e.heard = heard;
+                self.book.insert(k, e);
+                true
+            }
+        }
+    }
+
+    /// Copy what the radio has for this contact into the book.
+    fn book_from_radio(&mut self, key: &[u8; 32]) {
+        if let Some(c) = self.contacts.iter().find(|c| &c.key == key) {
+            let rec = c.to_rec();
+            let heard = c.heard_local;
+            self.book_upsert(&rec, heard);
+        }
+    }
+
+    /// A contact as kept in the address book (for nodes not on the radio).
+    pub fn book_contact(&self, key: &[u8; 32]) -> Option<Contact> {
+        let e = self.book.get(&p::hex(key))?;
+        let mut c = contact_from(e.to_rec(*key));
+        c.heard_local = e.heard;
+        Some(c)
+    }
+
+    pub fn on_radio(&self, key: &[u8; 32]) -> bool {
+        self.contacts.iter().any(|c| &c.key == key)
+    }
+
+    /// How many contacts the radio can hold (0 when it didn't say).
+    pub fn capacity(&self) -> usize {
+        self.device.as_ref().map(|d| d.max_contacts as usize).unwrap_or(0)
+    }
+
+    pub fn free_slots(&self) -> usize {
+        match self.capacity() {
+            0 => 0,
+            cap => cap.saturating_sub(self.contacts.len()),
+        }
+    }
+
+    /// Put a node from the address book (back) on the radio.
+    pub fn put_on_radio(&mut self, key: [u8; 32]) {
+        if self.on_radio(&key) {
+            return;
+        }
+        let Some(e) = self.book.get(&p::hex(&key)) else { return };
+        let rec = e.to_rec(key);
+        self.enqueue(p::cmd_add_update_contact(&rec), Tag::Added(key));
+    }
+
+    /// Forget a node that is only in this PC's address book.
+    pub fn forget(&mut self, key: [u8; 32]) {
+        if !self.on_radio(&key) && self.book.remove(&p::hex(&key)).is_some() {
+            self.book_dirty = true;
+        }
+    }
+
+    /// Star a node: the radio never replaces starred nodes when it is full,
+    /// and the tidy-up never takes them off.
+    pub fn set_favourite(&mut self, key: [u8; 32], on: bool) {
+        let Some(c) = self.contacts.iter_mut().find(|c| c.key == key) else { return };
+        if on {
+            c.flags |= p::CONTACT_FLAG_FAVOURITE;
+        } else {
+            c.flags &= !p::CONTACT_FLAG_FAVOURITE;
+        }
+        let rec = c.to_rec();
+        let heard = c.heard_local;
+        let note = if on { "Starred: it stays on the radio" } else { "Star removed" };
+        self.enqueue(p::cmd_add_update_contact(&rec), Tag::Note(note));
+        self.book_upsert(&rec, heard);
+    }
+
+    fn ask_advert_path(&mut self, key: [u8; 32]) {
+        if self.queue.len() > 24 {
+            return; // busy; not important
+        }
+        if let Some(t) = self.advert_asked.get(&key) {
+            if t.elapsed() < ADVERT_PATH_EVERY {
+                return;
+            }
+        }
+        self.advert_asked.insert(key, Instant::now());
+        self.enqueue(p::cmd_get_advert_path(&key), Tag::AdvertPath(key));
+    }
+
+    pub fn request_autoadd(&mut self) {
+        self.enqueue(p::cmd_simple(p::CMD_GET_AUTOADD_CONFIG), Tag::None);
+    }
+
+    /// Choose what the radio saves by itself. `manual` = only the types in
+    /// `config`; `max_hops` 0 = any distance.
+    pub fn set_auto_add(&mut self, manual: bool, config: u8, max_hops: u8) {
+        self.enqueue(p::cmd_set_manual_add(manual), Tag::Note("Saving rules updated"));
+        if self.autoadd_supported != Some(false) {
+            self.enqueue(p::cmd_set_autoadd(config, max_hops), Tag::Quiet);
+            self.request_autoadd();
+        }
+        self.enqueue(p::cmd_app_start(APP_NAME), Tag::None);
+    }
+
+    /// Which repeaters the tidy-up would take off and put on right now.
+    pub fn tidy_plan(&self, cfg: TidyCfg) -> TidyPlan {
+        let on: HashSet<String> = self.contacts.iter().map(|c| p::hex(&c.key)).collect();
+        let me = self.me.as_ref().filter(|m| m.lat != 0.0 || m.lon != 0.0).map(|m| (m.lat, m.lon));
+        let now = p::now_unix();
+        if on.iter().all(|k| self.book.contains_key(k)) {
+            return book::plan_tidy(&self.book, &on, cfg.keep, cfg.by, me, self.free_slots(), now);
+        }
+        // radio contacts not yet in the book still count
+        let mut book = self.book.clone();
+        for c in &self.contacts {
+            book.entry(p::hex(&c.key)).or_insert_with(|| {
+                let mut e = BookEntry::from_rec(&c.to_rec());
+                e.heard = c.heard_local;
+                e
+            });
+        }
+        book::plan_tidy(&book, &on, cfg.keep, cfg.by, me, self.free_slots(), now)
+    }
+
+    /// Take far repeaters off the radio and put close ones on.
+    pub fn tidy(&mut self, cfg: TidyCfg, auto: bool) {
+        self.last_tidy = Some(Instant::now());
+        self.tidy_due = false;
+        let plan = self.tidy_plan(cfg);
+        if plan.is_empty() {
+            if !auto {
+                self.toast("Nothing to change: the radio already has the closest repeaters", true);
+            }
+            return;
+        }
+        for k in &plan.remove {
+            self.book_from_radio(k);
+            self.enqueue(p::cmd_with_key(p::CMD_REMOVE_CONTACT, k), Tag::Quiet);
+            self.contacts.retain(|c| &c.key != k);
+        }
+        for k in plan.add.clone() {
+            self.put_on_radio(k);
+        }
+        let msg = format!(
+            "Tidy-up: took {} repeater(s) off the radio and put {} on; {} repeaters now on the radio",
+            plan.remove.len(),
+            plan.add.len(),
+            plan.kept
+        );
+        self.info(msg.clone());
+        self.tidy_result = Some(format!("{} · {}", chrono::Local::now().format("%H:%M"), msg));
+        if !auto {
+            self.toast(msg, true);
+        }
+    }
+
+    /// Run the tidy-up when something changed, at most once a minute.
+    pub fn auto_tidy(&mut self, cfg: TidyCfg) {
+        if self.phase != Phase::Ready || !self.tidy_due || self.busy_with_contacts() {
+            return;
+        }
+        if self.last_tidy.map(|t| t.elapsed() < AUTO_TIDY_EVERY).unwrap_or(false) {
+            return;
+        }
+        self.tidy(cfg, true);
+    }
+
+    /// Still loading contacts or working through earlier changes?
+    fn busy_with_contacts(&self) -> bool {
+        let busy = |t: &Tag| matches!(t, Tag::Contacts(_) | Tag::Added(_) | Tag::Quiet);
+        self.queue.iter().any(|q| busy(&q.tag)) || self.in_flight.as_ref().map(|f| busy(&f.tag)).unwrap_or(false)
     }
 
     pub fn reboot(&mut self) {
@@ -376,6 +655,13 @@ impl Session {
             let Ok(ch) = ch.parse::<u8>() else { return };
             p::cmd_send_channel_txt(ch, m.ts, &m.text)
         } else if let Some(key) = conv.strip_prefix("c:").and_then(p::parse_hex) {
+            // someone kept only on this PC: put them back on the radio first
+            if let Ok(k) = <[u8; 32]>::try_from(key.as_slice()) {
+                if !self.on_radio(&k) && self.book.contains_key(&p::hex(&k)) {
+                    self.info("Putting this contact back on the radio before sending".into());
+                    self.put_on_radio(k);
+                }
+            }
             p::cmd_send_txt(m.attempt, m.ts, &key, &m.text)
         } else {
             return;
@@ -570,6 +856,20 @@ impl Session {
                     self.refresh_contacts(true);
                     self.refresh_channels();
                     self.queue_sync();
+                    self.request_autoadd();
+                }
+            }
+            Frame::AutoAddConfig { config, max_hops } => {
+                self.autoadd = Some((config, max_hops));
+                self.autoadd_supported = Some(true);
+                self.finish_in_flight();
+            }
+            Frame::AdvertPath { path_len, .. } => {
+                if let Some(InFlight { tag: Tag::AdvertPath(key), .. }) = self.finish_in_flight() {
+                    if let Some(e) = self.book.get_mut(&p::hex(&key)) {
+                        e.advert_hops = p::path_hops(path_len);
+                        self.book_dirty = true;
+                    }
                 }
             }
             Frame::ContactsStart(_) => {
@@ -600,6 +900,12 @@ impl Session {
                 if most_recent > self.contacts_since {
                     self.contacts_since = most_recent;
                 }
+                // everything on the radio is in the address book too
+                let recs: Vec<(p::ContactRec, u32)> = self.contacts.iter().map(|c| (c.to_rec(), c.heard_local)).collect();
+                for (rec, heard) in recs {
+                    self.book_upsert(&rec, heard);
+                }
+                self.tidy_due = true;
                 self.fix_titles();
                 if in_code == Some(p::CMD_GET_CONTACTS) {
                     self.finish_in_flight();
@@ -642,6 +948,16 @@ impl Session {
                     match done.tag {
                         Tag::Msg { conv, id } => self.mark(&conv, id, MsgStatus::Sent),
                         Tag::Note(n) => self.toast(n, true),
+                        Tag::Added(key) => {
+                            if !self.on_radio(&key) {
+                                if let Some(e) = self.book.get(&p::hex(&key)) {
+                                    let mut c = contact_from(e.to_rec(key));
+                                    c.heard_local = e.heard;
+                                    self.contacts.push(c);
+                                    self.fix_titles();
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -649,16 +965,31 @@ impl Session {
             Frame::Err(e) => {
                 let done = self.finish_in_flight();
                 let what = done.as_ref().map(|d| p::code_name(d.code, true)).unwrap_or("command");
-                if done.as_ref().map(|d| d.code) == Some(p::CMD_GET_CHANNEL) {
-                    // channel slot doesn't exist: not worth a warning
-                } else if done.as_ref().map(|d| d.code) == Some(p::CMD_SET_DEVICE_TIME) {
+                let code = done.as_ref().map(|d| d.code);
+                let quiet = matches!(done.as_ref().map(|d| &d.tag), Some(Tag::Quiet | Tag::AdvertPath(_) | Tag::Added(_)));
+                if code == Some(p::CMD_GET_CHANNEL) || code == Some(p::CMD_GET_ADVERT_PATH) {
+                    // empty channel slot / no recent advert: not worth a warning
+                } else if code == Some(p::CMD_SET_DEVICE_TIME) {
                     // radio clock already ahead of ours: fine
+                } else if code == Some(p::CMD_GET_AUTOADD_CONFIG) {
+                    // older firmware: only "save every node: on/off" is offered
+                    self.autoadd_supported = Some(false);
+                } else if quiet {
+                    self.push_log(LogDir::Error, "error".into(), format!("{what}: {}", p::err_text(e)));
                 } else {
                     self.toast(format!("{what}: {}", p::err_text(e)), false);
                 }
                 match done.map(|d| d.tag) {
                     Some(Tag::Msg { conv, id }) => self.mark(&conv, id, MsgStatus::Failed),
                     Some(Tag::Contacts(_)) => self.pending_contacts.clear(),
+                    Some(Tag::Added(key)) => {
+                        let name = self.book.get(&p::hex(&key)).map(|e| e.name.clone()).unwrap_or_default();
+                        if e == 3 {
+                            self.toast_full(&format!("The radio is full, so {name} couldn't be put on it"));
+                        } else {
+                            self.toast(format!("Couldn't put {name} on the radio: {}", p::err_text(e)), false);
+                        }
+                    }
                     _ => {}
                 }
                 if in_code == Some(p::CMD_SYNC_NEXT_MESSAGE) {
@@ -687,26 +1018,55 @@ impl Session {
                 }
             }
             Frame::PushMsgWaiting => self.queue_sync(),
-            Frame::PushNewAdvert(c) => {
-                let mut c = contact_from(c);
-                c.heard_local = p::now_unix();
-                let name = c.name.clone();
-                self.contacts.retain(|x| x.key != c.key);
-                self.contacts.push(c);
-                self.fix_titles();
-                self.toast(format!("New node heard: {name}"), true);
+            Frame::PushNewAdvert(rec) => {
+                // heard, but the radio didn't save it (its rules, or it's
+                // full): keep it in this PC's address book
+                let key = rec.pub_key;
+                let kind = rec.kind;
+                let name = if rec.name.is_empty() { format!("Node {}", p::hex(&key[..4])) } else { rec.name.clone() };
+                let new = self.book_upsert(&rec, p::now_unix());
+                self.ask_advert_path(key);
+                if kind == p::ADV_TYPE_REPEATER {
+                    self.tidy_due = true;
+                }
+                if new {
+                    let quiet = self.new_toast_at.map(|t| t.elapsed() < Duration::from_secs(10)).unwrap_or(false);
+                    if quiet {
+                        self.info(format!("New node heard: {name} (saved on this PC)"));
+                    } else {
+                        self.new_toast_at = Some(Instant::now());
+                        self.toast(format!("New node heard: {name} (saved on this PC)"), true);
+                    }
+                }
             }
             Frame::PushAdvert(key) => {
+                let now = p::now_unix();
+                let mut repeater = false;
                 if let Some(c) = self.contacts.iter_mut().find(|c| c.key == key) {
-                    c.heard_local = p::now_unix();
+                    c.heard_local = now;
+                    repeater = c.kind == p::ADV_TYPE_REPEATER;
+                }
+                if let Some(e) = self.book.get_mut(&p::hex(&key)) {
+                    e.heard = now;
+                    repeater |= e.kind == p::ADV_TYPE_REPEATER;
+                    self.book_dirty = true;
+                }
+                if repeater {
+                    self.ask_advert_path(key);
                 }
                 self.refresh_contacts(false);
             }
             Frame::PushPathUpdated(_) => self.refresh_contacts(false),
             Frame::PushContactDeleted(key) => {
+                // the radio made room by dropping its oldest node
+                self.book_from_radio(&key);
                 self.contacts.retain(|c| c.key != key);
+                self.tidy_due = true;
             }
-            Frame::PushContactsFull => self.toast("The radio's contact list is full", false),
+            Frame::PushContactsFull => {
+                self.tidy_due = true;
+                self.toast_full("The radio's contact list is full. New nodes are kept on this PC instead.");
+            }
             Frame::PushLogRx { snr, rssi, len } => {
                 self.last_rx = Some((snr, rssi, p::now_unix()));
                 self.rx_count += 1;
@@ -747,12 +1107,62 @@ fn contact_from(c: p::ContactRec) -> Contact {
     Contact {
         key: c.pub_key,
         kind: c.kind,
+        flags: c.flags,
         out_path_len: c.out_path_len,
+        path_raw: c.path_raw,
+        path: c.path,
         name: if c.name.is_empty() { format!("Node {}", p::hex(&c.pub_key[..4])) } else { c.name },
         last_advert: c.last_advert,
         lat: c.lat,
         lon: c.lon,
         lastmod: c.lastmod,
         heard_local: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settled(s: &Session) -> bool {
+        s.queue.is_empty() && s.in_flight.is_none()
+    }
+
+    fn wait_for(s: &mut Session, secs: u64, done: impl Fn(&Session) -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end {
+            s.poll();
+            if done(s) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// The whole loop against the demo radio: a full radio, a burst of new
+    /// repeaters kept on the PC, then a tidy down to the closest 30.
+    #[test]
+    fn busy_demo_mesh_tidies_down_to_the_closest_repeaters() {
+        let mut s = Session::open(Target::Demo, eframe::egui::Context::default());
+        assert!(wait_for(&mut s, 15, |s| s.phase == Phase::Ready && settled(s)), "never got ready");
+        assert_eq!(s.capacity(), 60);
+        assert_eq!(s.contacts.len(), 60, "demo radio starts full");
+        // new repeaters are heard but the radio has no room: they land on the PC
+        assert!(wait_for(&mut s, 20, |s| s.book.len() >= 70 && settled(s)), "book only has {}", s.book.len());
+        // stop the radio saving repeaters by itself, then tidy
+        s.set_auto_add(true, p::AUTO_ADD_CHAT, 0);
+        assert!(wait_for(&mut s, 10, |s| s.autoadd == Some((p::AUTO_ADD_CHAT, 0)) && settled(s)));
+        let cfg = TidyCfg { keep: 30, by: Closest::Distance };
+        assert!(!s.tidy_plan(cfg).is_empty());
+        s.tidy(cfg, false);
+        assert!(wait_for(&mut s, 20, |s| settled(s)), "tidy never finished");
+        let reps: Vec<&Contact> = s.contacts.iter().filter(|c| c.kind == p::ADV_TYPE_REPEATER).collect();
+        assert_eq!(reps.len(), 30, "{:?}", s.tidy_result);
+        assert!(reps.iter().any(|c| c.name == "Hilltop Repeater" && c.favourite()), "favourite kept");
+        // nothing that was taken off is forgotten
+        assert!(s.book.len() >= 70);
+        assert!(s.contacts.len() <= 60);
+        s.close();
     }
 }

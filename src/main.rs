@@ -1,4 +1,6 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// open as a normal window app on Windows, never with a terminal behind it
+// (debug builds too; only the test runner keeps its console)
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 // a few protocol fields are decoded for completeness but not shown yet
 #![allow(dead_code)]
 //! Mesh Desk: a desktop client for ESP32 LoRa radios running MeshCore
@@ -16,6 +18,7 @@
 
 mod app;
 mod ble;
+mod book;
 mod client;
 mod demo;
 mod link;
@@ -29,7 +32,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
-    let mut opts = Options { screenshot: None, demo: false, mode: None, scan: false, page: None, chat: None, send: None };
+    let mut opts =
+        Options { screenshot: None, demo: false, mode: None, scan: false, page: None, storage: false, chat: None, send: None };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -43,6 +47,10 @@ fn main() -> eframe::Result {
                 opts.page = match args.next().as_deref() {
                     Some("nodes") => Some(Page::Nodes),
                     Some("radio") => Some(Page::Radio),
+                    Some("storage") => {
+                        opts.storage = true;
+                        Some(Page::Radio)
+                    }
                     Some("log") => Some(Page::Log),
                     _ => Some(Page::Chats),
                 }
